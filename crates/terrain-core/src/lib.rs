@@ -2,6 +2,16 @@
 //! locality catalog config types (with oriented parametric 3D landmark proxies),
 //! and Phase 1+ modules for pyramid acceleration, horizon, and inverse solving.
 
+pub mod lpk;
+pub mod pyramid;
+pub mod synthetic;
+
+pub use lpk::{
+    compression, section_kind, GridHeader, InnerTerrain, LocalityPack, LpkError, LpkHeader,
+    LpkWriteOptions, OuterTerrain, PackMetadata, FLAG_HAS_OUTER_RING, FLAG_HAS_PREBUILT_MIPS,
+};
+pub use pyramid::{sample_bilinear, MaxMipPyramid, MipLevelMeta};
+
 use serde::{Deserialize, Serialize};
 
 /// Magic bytes for binary Lunaria locality pack (`.lpk` v1).
