@@ -10,6 +10,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 astro-core.workspace = true
+bytemuck.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 terrain-core.workspace = true
 wasm-bindgen.workspace = true
