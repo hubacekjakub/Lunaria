@@ -8,5 +8,11 @@ license.workspace = true
 [dependencies]
 astro-core.workspace = true
 clap.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 terrain-core.workspace = true
+tiff.workspace = true
 toml.workspace = true
+ureq.workspace = true
+zip.workspace = true

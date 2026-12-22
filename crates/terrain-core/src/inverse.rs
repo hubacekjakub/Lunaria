@@ -285,7 +285,7 @@ pub fn solve_inverse_grid(
                     continue;
                 }
                 let err_metric = (az_err / params.az_tol_rad).powi(2) + (alt_err / params.alt_tol_rad).powi(2);
-                if best_match.is_none_or(|m| err_metric < m.3) {
+                if best_match.is_none() || best_match.is_some_and(|m| err_metric < m.3) {
                     best_match = Some((ti, az_err, alt_err, err_metric));
                 }
             }

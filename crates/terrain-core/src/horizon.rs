@@ -373,6 +373,7 @@ pub fn sky_clearance_rad_pyramid(
 /// Ray-box intersection returning `(t_enter, t_exit)` for an axis-aligned 2D rectangle.
 /// Handles axis-parallel rays without `0.0 * INF = NaN`.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn intersect_ray_aabb(
     ox: f32,
     oy: f32,

@@ -137,6 +137,7 @@ impl MaxMipPyramid {
 
 /// Bilinearly sample a row-major grid at local ENU `(e_m, n_m)`.
 /// Returns `None` if outside the grid or if any contributing neighbor is non-finite.
+#[allow(clippy::too_many_arguments)]
 pub fn sample_bilinear(
     grid: &[f32],
     width: u32,

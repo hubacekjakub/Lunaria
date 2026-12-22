@@ -35,8 +35,9 @@ ruzstd = "0.9.1"
 
 # CLI & offline ETL (pure Rust)
 clap = { version = "4.6.10", features = ["derive"] }
+rayon = "1.12.0"
 tiff = "0.11.3"
-quick-xml = "0.43.0"
+ureq = "3.6.0"
 zip = "9.10.1"
 
 # WASM bindings
