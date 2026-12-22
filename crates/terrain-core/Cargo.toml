@@ -15,4 +15,9 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 toml.workspace = true
+
+[[bench]]
+name = "raymarch"
+harness = false

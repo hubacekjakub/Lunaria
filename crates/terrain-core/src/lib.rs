@@ -2,10 +2,20 @@
 //! locality catalog config types (with oriented parametric 3D landmark proxies),
 //! and Phase 1+ modules for pyramid acceleration, horizon, and inverse solving.
 
+pub mod horizon;
+pub mod inverse;
 pub mod lpk;
 pub mod pyramid;
 pub mod synthetic;
 
+pub use horizon::{
+    apparent_alt_rad_f32, compute_horizon_naive, compute_horizon_pyramid, line_of_sight_pyramid,
+    sky_clearance_rad_pyramid, upper_bound_apparent_alt_rad, HorizonConfig, HorizonProfile,
+};
+pub use inverse::{
+    angular_diff_rad, solve_inverse_grid, solve_reverse_ray_1d, CandidateSpot, InverseGridResult,
+    InverseParams,
+};
 pub use lpk::{
     compression, section_kind, GridHeader, InnerTerrain, LocalityPack, LpkError, LpkHeader,
     LpkWriteOptions, OuterTerrain, PackMetadata, FLAG_HAS_OUTER_RING, FLAG_HAS_PREBUILT_MIPS,
