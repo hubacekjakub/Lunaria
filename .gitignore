@@ -1,0 +1,24 @@
+# Rust build artifacts
+/target
+
+# Node / Svelte / Vite build outputs
+web/node_modules
+web/dist
+web/src/lib/wasm-pkg
+web/.svelte-kit
+
+# Raw ČÚZK downloads and local tile caches (processed .lpk packs in web/public/packs/ ARE tracked)
+data/cache
+data/raw
+*.tif
+*.tiff
+*.zip
+
+# Secrets & local environment
+.env
+.env.*
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+*.swp

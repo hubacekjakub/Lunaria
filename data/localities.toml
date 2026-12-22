@@ -1,0 +1,165 @@
+# Lunaria MVP Localities Catalog
+# All origins use WGS84/ETRS89 geodetic coordinates; elevations are EVRS/Bpv normal heights (m).
+# Geoid undulations (N0) are per-locality CR-2005 constants (m) used strictly for WGS84 ellipsoidal conversion.
+# Landmark proxy primitives are oriented in local ENU meters relative to the landmark anchor (yaw_deg clockwise from North).
+
+[[localities]]
+slug = "palava"
+name = "Pálava (Děvičky & Děvín)"
+region = "South Moravia"
+phase = 1
+origin_lat_deg = 48.8758
+origin_lon_deg = 16.6619
+origin_elev_m = 428.0
+geoid_undulation_m = 44.5
+inner_size_m = 12000.0
+inner_cell_m = 5.0
+outer_radius_m = 45000.0
+outer_cell_m = 50.0
+max_canopy_cap_m = 120.0
+description = "Limestone ridge geometry, Nové Mlýny water masking, distant Chřiby and White Carpathians horizon."
+
+[[localities.landmarks]]
+id = "devicky"
+name = "Hrad Děvičky"
+lat_deg = 48.8758
+lon_deg = 16.6619
+base_elev_m = 420.0
+top_elev_m = 436.0
+default_min_dist_m = 900.0
+default_max_dist_m = 5000.0
+primitives = [
+  { kind = "wall", e_m = 0.0, n_m = 0.0, base_z_offset_m = 0.0, width_m = 42.0, depth_m = 14.0, height_m = 11.0, yaw_deg = 52.0 },
+  { kind = "box", e_m = -14.0, n_m = -8.0, base_z_offset_m = 0.0, width_m = 11.0, depth_m = 11.0, height_m = 16.0, yaw_deg = 52.0 },
+  { kind = "cylinder", e_m = 18.0, n_m = 9.0, base_z_offset_m = 0.0, width_m = 9.0, depth_m = 9.0, height_m = 14.0, yaw_deg = 0.0 },
+]
+
+[[localities.landmarks]]
+id = "devin"
+name = "Děvín Summit"
+lat_deg = 48.8694
+lon_deg = 16.6500
+base_elev_m = 549.0
+top_elev_m = 594.0
+default_min_dist_m = 1500.0
+default_max_dist_m = 6000.0
+primitives = [
+  { kind = "cylinder", e_m = 0.0, n_m = 0.0, base_z_offset_m = 0.0, width_m = 4.5, depth_m = 4.5, height_m = 45.0, yaw_deg = 0.0 },
+  { kind = "box", e_m = 8.0, n_m = -4.0, base_z_offset_m = 0.0, width_m = 12.0, depth_m = 9.0, height_m = 8.0, yaw_deg = 30.0 },
+]
+
+[[localities]]
+slug = "prague"
+name = "Prague (Vyšehrad & Hradčany)"
+region = "Prague"
+phase = 3
+origin_lat_deg = 50.0642
+origin_lon_deg = 14.4194
+origin_elev_m = 225.0
+geoid_undulation_m = 45.8
+inner_size_m = 12000.0
+inner_cell_m = 5.0
+outer_radius_m = 40000.0
+outer_cell_m = 50.0
+max_canopy_cap_m = 220.0
+description = "Urban skyline and building DMP OK obstruction, Vltava river water masking, twin basilica spires."
+
+[[localities.landmarks]]
+id = "vysehrad"
+name = "Vyšehrad Basilica"
+lat_deg = 50.0642
+lon_deg = 14.4194
+base_elev_m = 225.0
+top_elev_m = 283.0
+default_min_dist_m = 800.0
+default_max_dist_m = 4500.0
+primitives = [
+  { kind = "box", e_m = 0.0, n_m = 0.0, base_z_offset_m = 0.0, width_m = 24.0, depth_m = 58.0, height_m = 24.0, yaw_deg = 98.0 },
+  { kind = "box", e_m = -22.0, n_m = 8.0, base_z_offset_m = 0.0, width_m = 8.5, depth_m = 8.5, height_m = 38.0, yaw_deg = 98.0 },
+  { kind = "cone", e_m = -22.0, n_m = 8.0, base_z_offset_m = 38.0, width_m = 8.5, depth_m = 8.5, height_m = 20.0, yaw_deg = 0.0 },
+  { kind = "box", e_m = -24.0, n_m = -6.0, base_z_offset_m = 0.0, width_m = 8.5, depth_m = 8.5, height_m = 38.0, yaw_deg = 98.0 },
+  { kind = "cone", e_m = -24.0, n_m = -6.0, base_z_offset_m = 38.0, width_m = 8.5, depth_m = 8.5, height_m = 20.0, yaw_deg = 0.0 },
+  { kind = "wall", e_m = -40.0, n_m = 0.0, base_z_offset_m = -28.0, width_m = 90.0, depth_m = 6.0, height_m = 28.0, yaw_deg = 12.0 },
+]
+
+[[localities.landmarks]]
+id = "hradcany"
+name = "St. Vitus Cathedral"
+lat_deg = 50.0909
+lon_deg = 14.4005
+base_elev_m = 260.0
+top_elev_m = 356.5
+default_min_dist_m = 1000.0
+default_max_dist_m = 5500.0
+primitives = [
+  { kind = "box", e_m = 0.0, n_m = 0.0, base_z_offset_m = 0.0, width_m = 36.0, depth_m = 110.0, height_m = 33.0, yaw_deg = 74.0 },
+  { kind = "box", e_m = 6.0, n_m = -12.0, base_z_offset_m = 0.0, width_m = 14.0, depth_m = 14.0, height_m = 68.0, yaw_deg = 74.0 },
+  { kind = "cone", e_m = 6.0, n_m = -12.0, base_z_offset_m = 68.0, width_m = 12.0, depth_m = 12.0, height_m = 28.5, yaw_deg = 0.0 },
+  { kind = "cone", e_m = -42.0, n_m = -18.0, base_z_offset_m = 34.0, width_m = 8.0, depth_m = 8.0, height_m = 48.0, yaw_deg = 0.0 },
+  { kind = "cone", e_m = -46.0, n_m = -4.0, base_z_offset_m = 34.0, width_m = 8.0, depth_m = 8.0, height_m = 48.0, yaw_deg = 0.0 },
+]
+
+[[localities]]
+slug = "trosky"
+name = "Trosky (Český ráj)"
+region = "Liberec"
+phase = 3
+origin_lat_deg = 50.5167
+origin_lon_deg = 15.2311
+origin_elev_m = 488.0
+geoid_undulation_m = 45.2
+inner_size_m = 12000.0
+inner_cell_m = 5.0
+outer_radius_m = 50000.0
+outer_cell_m = 50.0
+max_canopy_cap_m = 120.0
+description = "Iconic twin volcanic spires (Panna and Baba) with Ještěd and Krkonoše far-horizon validation."
+
+[[localities.landmarks]]
+id = "trosky"
+name = "Hrad Trosky"
+lat_deg = 50.5167
+lon_deg = 15.2311
+base_elev_m = 458.0
+top_elev_m = 514.0
+default_min_dist_m = 1200.0
+default_max_dist_m = 5800.0
+primitives = [
+  # Connecting saddle wall along WSW-ENE volcanic dyke
+  { kind = "wall", e_m = 0.0, n_m = 0.0, base_z_offset_m = 0.0, width_m = 72.0, depth_m = 18.0, height_m = 18.0, yaw_deg = 78.0 },
+  # Panna (east higher tower)
+  { kind = "box", e_m = 34.0, n_m = 7.0, base_z_offset_m = 0.0, width_m = 14.0, depth_m = 18.0, height_m = 56.0, yaw_deg = 78.0 },
+  # Baba (west broader tower)
+  { kind = "box", e_m = -32.0, n_m = -6.0, base_z_offset_m = 0.0, width_m = 20.0, depth_m = 16.0, height_m = 47.0, yaw_deg = 78.0 },
+]
+
+[[localities]]
+slug = "landstejn"
+name = "Hrad Landštejn"
+region = "South Bohemia"
+phase = 3
+origin_lat_deg = 49.0239
+origin_lon_deg = 15.2306
+origin_elev_m = 615.0
+geoid_undulation_m = 46.1
+inner_size_m = 10000.0
+inner_cell_m = 5.0
+outer_radius_m = 40000.0
+outer_cell_m = 50.0
+max_canopy_cap_m = 120.0
+description = "Dense South Bohemian forest canopy — primary stress test for DMP OK obstruction and trail masking."
+
+[[localities.landmarks]]
+id = "landstejn"
+name = "Hrad Landštejn"
+lat_deg = 49.0239
+lon_deg = 15.2306
+base_elev_m = 602.0
+top_elev_m = 640.0
+default_min_dist_m = 700.0
+default_max_dist_m = 4200.0
+primitives = [
+  { kind = "wall", e_m = 0.0, n_m = 0.0, base_z_offset_m = 0.0, width_m = 48.0, depth_m = 24.0, height_m = 14.0, yaw_deg = 15.0 },
+  { kind = "box", e_m = -16.0, n_m = -4.0, base_z_offset_m = 0.0, width_m = 11.0, depth_m = 11.0, height_m = 38.0, yaw_deg = 15.0 },
+  { kind = "box", e_m = 15.0, n_m = 6.0, base_z_offset_m = 0.0, width_m = 13.0, depth_m = 13.0, height_m = 29.0, yaw_deg = 15.0 },
+]
