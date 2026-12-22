@@ -1418,11 +1418,13 @@ version = "0.1.0"
 dependencies = [
  "astro-core",
  "axum",
+ "http-body-util",
  "serde",
  "serde_json",
  "terrain-core",
  "tokio",
  "toml",
+ "tower",
  "tower-http",
 ]
 
@@ -1939,6 +1941,7 @@ name = "terrain-gpu-test"
 version = "0.1.0"
 dependencies = [
  "astro-core",
+ "bytemuck",
  "pollster",
  "terrain-core",
  "wgpu",
@@ -1965,6 +1968,8 @@ name = "terrain-wasm"
 version = "0.1.0"
 dependencies = [
  "astro-core",
+ "bytemuck",
+ "serde",
  "serde_json",
  "terrain-core",
  "wasm-bindgen",
