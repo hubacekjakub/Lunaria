@@ -1,0 +1,55 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/astro-core",
+    "crates/terrain-core",
+    "crates/terrain-wasm",
+    "crates/terrain-prep",
+    "crates/terrain-gpu-test",
+    "crates/planner-api",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT"
+
+[workspace.dependencies]
+astro-core = { path = "crates/astro-core" }
+terrain-core = { path = "crates/terrain-core" }
+
+# Ephemeris (100% pure Rust, zero dependencies)
+solar-ephemeris = "0.2.0"
+
+# Serialization & config
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+toml = "1.2.3"
+thiserror = "2.0.21"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+crc32fast = "1.5.6"
+
+# Binary pack compression (pure Rust decoder for WASM)
+ruzstd = "0.9.1"
+
+# CLI & offline ETL (pure Rust)
+clap = { version = "4.6.10", features = ["derive"] }
+tiff = "0.11.3"
+quick-xml = "0.43.0"
+zip = "9.10.1"
+
+# WASM bindings
+wasm-bindgen = "0.2.130"
+
+# Optional backend server
+axum = "0.8.9"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net"] }
+tower-http = { version = "0.7.1", features = ["cors", "fs"] }
+
+# GPU parity test harness
+wgpu = "31.0.1"
+pollster = "1.0.3"
+
+# Benchmarking
+criterion = "0.8.2"
