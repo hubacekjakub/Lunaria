@@ -1,0 +1,411 @@
+<script lang="ts">
+  import { onDestroy, onMount } from 'svelte';
+  import { Map as MapLibreMap, setWorkerUrl, type GeoJSONSource, type ImageSource } from 'maplibre-gl';
+  import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
+  import 'maplibre-gl/dist/maplibre-gl.css';
+
+  setWorkerUrl(maplibreWorkerUrl);
+  import type {
+    BoundsWgs84,
+    CandidateSpot,
+    HillshadeResult,
+    LandmarkConfig,
+  } from '../compute/types';
+  import { buildCuzkStyle, type BasemapKind } from './cuzk-styles';
+
+  interface Props {
+    basemap: BasemapKind;
+    bounds: BoundsWgs84 | null;
+    hillshade: HillshadeResult | null;
+    contourRgba: Uint8ClampedArray | null;
+    contourWidth: number;
+    contourHeight: number;
+    landmarks: LandmarkConfig[];
+    activeLandmarkId: string;
+    candidates: CandidateSpot[];
+    selectedSpotIdx: number | null;
+    camLonLat: [number, number] | null;
+    bodyAzDeg: number | null;
+    hFovDeg: number;
+    toLonLat: (e: number, n: number) => [number, number];
+    oncamclick: (lon: number, lat: number) => void;
+    onselectspot: (idx: number) => void;
+    onselectlandmark: (id: string) => void;
+  }
+
+  let {
+    basemap,
+    bounds,
+    hillshade,
+    contourRgba,
+    contourWidth,
+    contourHeight,
+    landmarks,
+    activeLandmarkId,
+    candidates,
+    selectedSpotIdx,
+    camLonLat,
+    bodyAzDeg,
+    hFovDeg,
+    toLonLat,
+    oncamclick,
+    onselectspot,
+    onselectlandmark,
+  }: Props = $props();
+
+  let containerEl: HTMLDivElement | undefined = $state();
+  let map: MapLibreMap | null = null;
+  let mapReady = $state(false);
+  let lastBasemap: BasemapKind | null = null;
+  let fittedOnce = false;
+
+  const hillshadeCanvas = document.createElement('canvas');
+  const contourCanvas = document.createElement('canvas');
+
+  function paintCanvas(
+    canvas: HTMLCanvasElement,
+    rgba: Uint8ClampedArray,
+    w: number,
+    h: number
+  ): void {
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    const img = new ImageData(new Uint8ClampedArray(rgba), w, h);
+    ctx.putImageData(img, 0, 0);
+  }
+
+  function ensureOverlays(): void {
+    if (!map || !mapReady || !bounds) return;
+
+    if (!map.getSource('lunaria-hillshade')) {
+      hillshadeCanvas.width = 2;
+      hillshadeCanvas.height = 2;
+      map.addSource('lunaria-hillshade', {
+        type: 'canvas',
+        canvas: hillshadeCanvas,
+        animate: false,
+        coordinates: bounds.quad,
+      });
+      map.addLayer({
+        id: 'lunaria-hillshade-layer',
+        type: 'raster',
+        source: 'lunaria-hillshade',
+        paint: { 'raster-opacity': 0.58, 'raster-fade-duration': 0 },
+      });
+    }
+
+    if (!map.getSource('lunaria-contours')) {
+      contourCanvas.width = 2;
+      contourCanvas.height = 2;
+      map.addSource('lunaria-contours', {
+        type: 'canvas',
+        canvas: contourCanvas,
+        animate: false,
+        coordinates: bounds.quad,
+      });
+      map.addLayer({
+        id: 'lunaria-contours-layer',
+        type: 'raster',
+        source: 'lunaria-contours',
+        paint: { 'raster-opacity': 0.96, 'raster-fade-duration': 0 },
+      });
+    }
+
+    if (!map.getSource('lunaria-vectors')) {
+      map.addSource('lunaria-vectors', {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
+      });
+      map.addLayer({
+        id: 'lunaria-cone-fill',
+        type: 'fill',
+        source: 'lunaria-vectors',
+        filter: ['==', ['get', 'kind'], 'cone'],
+        paint: { 'fill-color': '#bae6fd', 'fill-opacity': 0.14 },
+      });
+      map.addLayer({
+        id: 'lunaria-ray-line',
+        type: 'line',
+        source: 'lunaria-vectors',
+        filter: ['==', ['get', 'kind'], 'target-ray'],
+        paint: {
+          'line-color': '#38bdf8',
+          'line-width': 2,
+          'line-dasharray': [3, 2],
+        },
+      });
+      map.addLayer({
+        id: 'lunaria-body-ray',
+        type: 'line',
+        source: 'lunaria-vectors',
+        filter: ['==', ['get', 'kind'], 'body-ray'],
+        paint: {
+          'line-color': '#fef3c7',
+          'line-width': 1.6,
+          'line-opacity': 0.85,
+        },
+      });
+      map.addLayer({
+        id: 'lunaria-candidates',
+        type: 'circle',
+        source: 'lunaria-vectors',
+        filter: ['==', ['get', 'kind'], 'candidate'],
+        paint: {
+          'circle-radius': ['case', ['==', ['get', 'selected'], true], 7, 5],
+          'circle-color': ['case', ['==', ['get', 'selected'], true], '#fef3c7', '#38bdf8'],
+          'circle-stroke-color': '#050811',
+          'circle-stroke-width': 1.5,
+        },
+      });
+      map.addLayer({
+        id: 'lunaria-landmarks',
+        type: 'circle',
+        source: 'lunaria-vectors',
+        filter: ['==', ['get', 'kind'], 'landmark'],
+        paint: {
+          'circle-radius': ['case', ['==', ['get', 'active'], true], 8, 6],
+          'circle-color': '#0b1222',
+          'circle-stroke-color': ['case', ['==', ['get', 'active'], true], '#fef3c7', '#bae6fd'],
+          'circle-stroke-width': 2.5,
+        },
+      });
+      map.addLayer({
+        id: 'lunaria-camera',
+        type: 'circle',
+        source: 'lunaria-vectors',
+        filter: ['==', ['get', 'kind'], 'camera'],
+        paint: {
+          'circle-radius': 8,
+          'circle-color': '#fef3c7',
+          'circle-stroke-color': '#050811',
+          'circle-stroke-width': 2.5,
+        },
+      });
+    }
+  }
+
+  function updateVectorFeatures(): void {
+    if (!map || !mapReady) return;
+    const src = map.getSource('lunaria-vectors') as GeoJSONSource | undefined;
+    if (!src) return;
+    const features: Array<{
+      type: 'Feature';
+      properties: Record<string, unknown>;
+      geometry:
+        | { type: 'Point'; coordinates: [number, number] }
+        | { type: 'LineString'; coordinates: [number, number][] }
+        | { type: 'Polygon'; coordinates: [number, number][][] };
+    }> = [];
+
+    for (const lm of landmarks) {
+      features.push({
+        type: 'Feature',
+        properties: { kind: 'landmark', id: lm.id, active: lm.id === activeLandmarkId },
+        geometry: { type: 'Point', coordinates: [lm.lon_deg, lm.lat_deg] },
+      });
+    }
+
+    candidates.forEach((c, idx) => {
+      const ll = toLonLat(c.e_m, c.n_m);
+      features.push({
+        type: 'Feature',
+        properties: { kind: 'candidate', idx, selected: selectedSpotIdx === idx },
+        geometry: { type: 'Point', coordinates: ll },
+      });
+    });
+
+    const activeLm = landmarks.find((l) => l.id === activeLandmarkId);
+    if (camLonLat) {
+      features.push({
+        type: 'Feature',
+        properties: { kind: 'camera' },
+        geometry: { type: 'Point', coordinates: camLonLat },
+      });
+
+      if (activeLm) {
+        features.push({
+          type: 'Feature',
+          properties: { kind: 'target-ray' },
+          geometry: {
+            type: 'LineString',
+            coordinates: [camLonLat, [activeLm.lon_deg, activeLm.lat_deg]],
+          },
+        });
+
+        // Build telephoto view-cone polygon toward the active landmark.
+        const dLon = activeLm.lon_deg - camLonLat[0];
+        const dLat = activeLm.lat_deg - camLonLat[1];
+        const cosLat = Math.cos((camLonLat[1] * Math.PI) / 180);
+        const dx = dLon * cosLat;
+        const dy = dLat;
+        const dist = Math.hypot(dx, dy);
+        if (dist > 1e-6) {
+          const az = Math.atan2(dx, dy);
+          const half = Math.max(0.03, ((hFovDeg * Math.PI) / 360) * 1.6);
+          const rayLen = dist * 1.25;
+          const ptAt = (a: number): [number, number] => [
+            camLonLat[0] + (Math.sin(a) * rayLen) / cosLat,
+            camLonLat[1] + Math.cos(a) * rayLen,
+          ];
+          features.push({
+            type: 'Feature',
+            properties: { kind: 'cone' },
+            geometry: {
+              type: 'Polygon',
+              coordinates: [[camLonLat, ptAt(az - half), ptAt(az), ptAt(az + half), camLonLat]],
+            },
+          });
+        }
+      }
+
+      // Live celestial azimuth ray from Camera Pin (moves as you scrub time slider).
+      if (bodyAzDeg !== null) {
+        const azRad = (bodyAzDeg * Math.PI) / 180;
+        const cosLat = Math.cos((camLonLat[1] * Math.PI) / 180);
+        const rayDeg = 0.055; // ~6 km visual indicator
+        features.push({
+          type: 'Feature',
+          properties: { kind: 'body-ray' },
+          geometry: {
+            type: 'LineString',
+            coordinates: [
+              camLonLat,
+              [
+                camLonLat[0] + (Math.sin(azRad) * rayDeg) / cosLat,
+                camLonLat[1] + Math.cos(azRad) * rayDeg,
+              ],
+            ],
+          },
+        });
+      }
+    }
+
+    src.setData({ type: 'FeatureCollection', features });
+  }
+
+  onMount(() => {
+    if (!containerEl) return;
+    lastBasemap = basemap;
+    const m = new MapLibreMap({
+      container: containerEl,
+      style: buildCuzkStyle(basemap),
+      center: [16.6619, 48.8758],
+      zoom: 12.1,
+      attributionControl: false,
+    });
+    map = m;
+
+    m.on('error', () => {
+      // Suppress transient/offline external WMTS tile failures so E2E stays clean.
+    });
+
+    m.on('style.load', () => {
+      mapReady = true;
+      ensureOverlays();
+      if (hillshade) {
+        paintCanvas(hillshadeCanvas, hillshade.rgba, hillshade.width, hillshade.height);
+        (m.getSource('lunaria-hillshade') as ImageSource | undefined)?.updateImage({
+          image: hillshadeCanvas,
+        });
+        m.triggerRepaint();
+      }
+      if (contourRgba && contourWidth > 0 && contourHeight > 0) {
+        paintCanvas(contourCanvas, contourRgba, contourWidth, contourHeight);
+        (m.getSource('lunaria-contours') as ImageSource | undefined)?.updateImage({
+          image: contourCanvas,
+        });
+        m.triggerRepaint();
+      }
+      updateVectorFeatures();
+    });
+
+    m.on('click', (ev) => {
+      const candHits = m.queryRenderedFeatures(ev.point, { layers: ['lunaria-candidates'] });
+      if (candHits.length > 0) {
+        const idx = Number(candHits[0].properties?.idx);
+        if (Number.isFinite(idx)) {
+          onselectspot(idx);
+          return;
+        }
+      }
+      const lmHits = m.queryRenderedFeatures(ev.point, { layers: ['lunaria-landmarks'] });
+      if (lmHits.length > 0) {
+        const id = String(lmHits[0].properties?.id ?? '');
+        if (id) {
+          onselectlandmark(id);
+          return;
+        }
+      }
+      oncamclick(ev.lngLat.lng, ev.lngLat.lat);
+    });
+  });
+
+  $effect(() => {
+    const kind = basemap;
+    if (!map || lastBasemap === kind) return;
+    lastBasemap = kind;
+    mapReady = false;
+    map.setStyle(buildCuzkStyle(kind));
+  });
+
+  $effect(() => {
+    if (!map || !mapReady || !bounds) return;
+    ensureOverlays();
+    if (!fittedOnce) {
+      fittedOnce = true;
+      const sw = bounds.quad[3];
+      const ne = bounds.quad[1];
+      map.fitBounds([sw, ne], { padding: { top: 40, bottom: 90, left: 40, right: 320 }, duration: 0 });
+    }
+  });
+
+  $effect(() => {
+    if (!map || !mapReady || !hillshade) return;
+    ensureOverlays();
+    paintCanvas(hillshadeCanvas, hillshade.rgba, hillshade.width, hillshade.height);
+    const src = map.getSource('lunaria-hillshade') as ImageSource | undefined;
+    src?.updateImage({ image: hillshadeCanvas });
+    map.triggerRepaint();
+  });
+
+  $effect(() => {
+    if (!map || !mapReady || !contourRgba || contourWidth <= 0 || contourHeight <= 0) return;
+    ensureOverlays();
+    paintCanvas(contourCanvas, contourRgba, contourWidth, contourHeight);
+    const src = map.getSource('lunaria-contours') as ImageSource | undefined;
+    src?.updateImage({ image: contourCanvas });
+    map.triggerRepaint();
+  });
+
+  $effect(() => {
+    // Track reactive dependencies explicitly so MapLibre GeoJSON stays synced.
+    void landmarks;
+    void activeLandmarkId;
+    void candidates;
+    void selectedSpotIdx;
+    void camLonLat;
+    void bodyAzDeg;
+    void hFovDeg;
+    updateVectorFeatures();
+  });
+
+  onDestroy(() => {
+    map?.remove();
+    map = null;
+  });
+</script>
+
+<div class="map-container" bind:this={containerEl} data-canvas="maplibre-webgl2"></div>
+
+<style>
+  .map-container {
+    width: 100%;
+    height: 100%;
+    position: relative;
+    background: #050811;
+  }
+</style>

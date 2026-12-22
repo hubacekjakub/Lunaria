@@ -1,203 +1,415 @@
 <script lang="ts">
-  // Phase 0 shell: Moonlight Tactical Console layout with separate canvas hosts
-  // for MapLibre GL JS (WebGL 2) and Three.js r188 WebGPURenderer (Camera PiP).
+  import { onDestroy, onMount } from 'svelte';
+  import { LunariaComputeEngine } from './lib/compute/engine';
+  import type {
+    BoundsWgs84,
+    CandidateSpot,
+    CelestialBody,
+    ComputeBackend,
+    HorizonProfile,
+    InverseParams,
+    LandmarkConfig,
+    TopocentricState,
+    TrackSample,
+  } from './lib/compute/types';
+  import { CUZK_ATTRIBUTION, type BasemapKind } from './lib/map/cuzk-styles';
+  import MapView from './lib/map/MapView.svelte';
+  import ControlRail from './lib/ui/ControlRail.svelte';
+  import TimeScrubber from './lib/ui/TimeScrubber.svelte';
 
-  type LocalityOption = { slug: string; name: string; landmark: string; elevM: number };
+  const engine = new LunariaComputeEngine();
 
-  const localities: LocalityOption[] = [
-    { slug: 'palava', name: 'Pálava', landmark: 'Hrad Děvičky', elevM: 428 },
-    { slug: 'prague', name: 'Prague', landmark: 'Vyšehrad Basilica', elevM: 225 },
-    { slug: 'trosky', name: 'Trosky', landmark: 'Hrad Trosky', elevM: 488 },
-    { slug: 'landstejn', name: 'Landštejn', landmark: 'Hrad Landštejn', elevM: 615 },
-  ];
+  let status = $state<'loading' | 'ready' | 'error'>('loading');
+  let errorMsg = $state<string | null>(null);
+  let computing = $state(false);
+  let backend = $state<ComputeBackend>('WASM CPU');
+  let adapterName = $state('Initializing…');
+  let computeMs = $state(0);
 
   let selectedSlug = $state('palava');
-  let body = $state<'moon' | 'sun'>('moon');
+  let landmarks = $state<LandmarkConfig[]>([]);
+  let activeLandmarkId = $state('');
+  let bounds = $state<BoundsWgs84 | null>(null);
+  let hillshade = $state<{ width: number; height: number; rgba: Uint8ClampedArray } | null>(null);
+  let contourRgba = $state<Uint8ClampedArray | null>(null);
+  let contourWidth = $state(0);
+  let contourHeight = $state(0);
+  let candidates = $state<CandidateSpot[]>([]);
+  let selectedSpotIdx = $state<number | null>(null);
+  let horizonProfile = $state<HorizonProfile | null>(null);
+
+  let body = $state<CelestialBody>('moon');
   let dateStr = $state('2026-12-23');
+  let altMinDeg = $state(0.0);
   let altMaxDeg = $state(5.0);
   let trailsOnly = $state(false);
+  let basemap = $state<BasemapKind>('ztm');
   let focalMm = $state(300);
   let pipExpanded = $state(false);
   let menuOpen = $state(true);
 
-  const activeLocality = $derived(
-    localities.find((l) => l.slug === selectedSlug) ?? localities[0]
+  let camLonLat = $state<[number, number] | null>(null);
+  let camEnu = $state<{ e: number; n: number; gz: number } | null>(null);
+  let activeTrack = $state<TrackSample[]>([]);
+  let timeRelS = $state(0);
+  let snappedTRelS = $state<number | null>(null);
+  let windowMinS = $state(0);
+  let windowMaxS = $state(86400);
+  let bodyState = $state<TopocentricState | null>(null);
+
+  const activeLandmark = $derived(
+    landmarks.find((l) => l.id === activeLandmarkId) ?? landmarks[0] ?? null
   );
 
+  const dayStartUtcMs = $derived.by(() => {
+    const [y, m, d] = dateStr.split('-').map(Number);
+    if (!y || !m || !d) return Date.UTC(2026, 11, 23);
+    return Date.UTC(y, m - 1, d, 0, 0, 0);
+  });
+
   const vFovDeg = $derived((2 * Math.atan(24 / (2 * focalMm)) * 180) / Math.PI);
+  const hFovDeg = $derived((2 * Math.atan(36 / (2 * focalMm)) * 180) / Math.PI);
+
+  const camTelemetry = $derived.by(() => {
+    if (!camEnu || !activeLandmark || status !== 'ready') return null;
+    const tEnu = engine.wgs84ToEnu(activeLandmark.lat_deg, activeLandmark.lon_deg);
+    const de = tEnu.east_m - camEnu.e;
+    const dn = tEnu.north_m - camEnu.n;
+    const distM = Math.hypot(de, dn);
+    const azDeg = ((Math.atan2(de, dn) * 180) / Math.PI + 360) % 360;
+    const targetGz = engine.sampleGroundZ(tEnu.east_m, tEnu.north_m);
+    const targetZ =
+      (Number.isFinite(targetGz) ? targetGz : activeLandmark.base_elev_m) +
+      Math.max(8, activeLandmark.top_elev_m - activeLandmark.base_elev_m) * 0.6;
+    const obsZ = camEnu.gz + 1.7;
+    const dropM = -((1 - 0.13) * distM * distM) / (2 * 6371000);
+    const targetAltDeg = (Math.atan2(targetZ - obsZ + dropM, Math.max(1, distM)) * 180) / Math.PI;
+    const subjH = Math.max(12, activeLandmark.top_elev_m - activeLandmark.base_elev_m);
+    const subjAngDeg = (Math.atan(subjH / Math.max(1, distM)) * 180) / Math.PI;
+    const bodyDiamDeg = bodyState ? (bodyState.semi_diam_rad * 2 * 180) / Math.PI : 0.54;
+    const scaleRatio = bodyDiamDeg / Math.max(0.05, subjAngDeg);
+    return { distKm: distM / 1000, azDeg, targetAltDeg, bodyDiamDeg, scaleRatio };
+  });
+
+  function updateBodyState(): void {
+    if (status !== 'ready' || !activeLandmark) return;
+    const lat = camLonLat ? camLonLat[1] : activeLandmark.lat_deg;
+    const lon = camLonLat ? camLonLat[0] : activeLandmark.lon_deg;
+    const elev = camEnu ? camEnu.gz + 1.7 : activeLandmark.base_elev_m;
+    bodyState = engine.bodyStateAt(body, dayStartUtcMs + Math.round(timeRelS) * 1000, lat, lon, elev);
+  }
+
+  async function refreshHorizon(e: number, n: number): Promise<void> {
+    if (status !== 'ready') return;
+    horizonProfile = await engine.horizon360(e, n, 360, true);
+  }
+
+  async function recomputeInverse(): Promise<void> {
+    if (status !== 'ready' || !activeLandmark) return;
+    computing = true;
+    try {
+      const tEnu = engine.wgs84ToEnu(activeLandmark.lat_deg, activeLandmark.lon_deg);
+      const tGz = engine.sampleGroundZ(tEnu.east_m, tEnu.north_m);
+      const targetZ =
+        (Number.isFinite(tGz) ? tGz : activeLandmark.base_elev_m) +
+        Math.max(8, activeLandmark.top_elev_m - activeLandmark.base_elev_m) * 0.6;
+
+      const track = engine.buildHorizonTrack(
+        body,
+        dayStartUtcMs,
+        activeLandmark.lat_deg,
+        activeLandmark.lon_deg,
+        Number.isFinite(tGz) ? tGz : activeLandmark.base_elev_m,
+        altMinDeg,
+        altMaxDeg,
+        60
+      );
+      activeTrack = track;
+
+      const params: InverseParams = {
+        target_e_m: tEnu.east_m,
+        target_n_m: tEnu.north_m,
+        target_z_m: targetZ,
+        min_dist_m: activeLandmark.default_min_dist_m,
+        max_dist_m: activeLandmark.default_max_dist_m,
+        eye_height_m: 1.7,
+        refraction_k: 0.13,
+        az_tol_rad: (0.85 * Math.PI) / 180,
+        alt_tol_rad: (0.85 * Math.PI) / 180,
+        trails_only: trailsOnly,
+        stride: 2, // 10 m live grid (1200×1200)
+        target_clearance_radius_m: 25.0,
+        sky_max_range_m: 50000.0,
+      };
+
+      const res = await engine.solveInverse(params, track, 5);
+      contourRgba = res.rgba;
+      contourWidth = res.width;
+      contourHeight = res.height;
+      candidates = res.top_candidates;
+      computeMs = res.computeMs;
+      backend = res.backend;
+
+      if (res.top_candidates.length > 0) {
+        selectCandidate(0);
+      } else {
+        selectedSpotIdx = null;
+        if (track.length > 0) {
+          const midT = track[Math.floor(track.length / 2)].t_rel_s;
+          setTimeWindowAround(midT);
+          timeRelS = midT;
+          snappedTRelS = midT;
+        }
+        updateBodyState();
+      }
+    } finally {
+      computing = false;
+    }
+  }
+
+  function setTimeWindowAround(centerT: number): void {
+    // Zoom bottom time scrubber to a +/- 90 minute window around the active alignment event.
+    windowMinS = Math.max(0, Math.floor((centerT - 5400) / 60) * 60);
+    windowMaxS = Math.min(86400, Math.ceil((centerT + 5400) / 60) * 60);
+  }
+
+  function selectCandidate(idx: number): void {
+    const spot = candidates[idx];
+    if (!spot) return;
+    selectedSpotIdx = idx;
+    const ll = engine.enuToWgs84(spot.e_m, spot.n_m);
+    camLonLat = [ll.lon_deg, ll.lat_deg];
+    camEnu = { e: spot.e_m, n: spot.n_m, gz: spot.ground_z_m };
+    // Auto-snap bottom time-scrubber bar to the optimal alignment timestamp t*.
+    snappedTRelS = spot.t_rel_s;
+    timeRelS = spot.t_rel_s;
+    setTimeWindowAround(spot.t_rel_s);
+    updateBodyState();
+    void refreshHorizon(spot.e_m, spot.n_m);
+  }
+
+  function handleCamClick(lon: number, lat: number): void {
+    if (status !== 'ready' || !activeLandmark) return;
+    const enu = engine.wgs84ToEnu(lat, lon);
+    const gz = engine.sampleGroundZ(enu.east_m, enu.north_m);
+    if (!Number.isFinite(gz)) return;
+    selectedSpotIdx = null;
+    camLonLat = [lon, lat];
+    camEnu = { e: enu.east_m, n: enu.north_m, gz };
+
+    // Auto-snap time slider to closest azimuth match in the current day's horizon track.
+    const tEnu = engine.wgs84ToEnu(activeLandmark.lat_deg, activeLandmark.lon_deg);
+    const targetAz = ((Math.atan2(tEnu.east_m - enu.east_m, tEnu.north_m - enu.north_m) + Math.PI * 2) % (Math.PI * 2));
+    if (activeTrack.length > 0) {
+      let best = activeTrack[0];
+      let bestDiff = Infinity;
+      for (const s of activeTrack) {
+        let d = Math.abs(s.az_rad - targetAz);
+        if (d > Math.PI) d = Math.PI * 2 - d;
+        if (d < bestDiff) {
+          bestDiff = d;
+          best = s;
+        }
+      }
+      snappedTRelS = best.t_rel_s;
+      timeRelS = best.t_rel_s;
+      setTimeWindowAround(best.t_rel_s);
+    }
+    updateBodyState();
+    void refreshHorizon(enu.east_m, enu.north_m);
+  }
+
+  async function loadLocality(slug: string): Promise<void> {
+    status = 'loading';
+    errorMsg = null;
+    try {
+      const info = await engine.loadPack(`/packs/${slug}.v1.lpk`, 4);
+      selectedSlug = slug;
+      landmarks = info.metadata.landmarks;
+      activeLandmarkId = info.metadata.landmarks[0]?.id ?? '';
+      bounds = info.bounds;
+      hillshade = info.hillshade;
+      backend = info.backend;
+      adapterName = info.adapterName;
+      computing = true;
+      status = 'ready';
+      await recomputeInverse();
+    } catch (err) {
+      errorMsg = err instanceof Error ? err.message : String(err);
+      status = 'error';
+    }
+  }
+
+  const toLonLat = (e: number, n: number): [number, number] => {
+    const g = engine.enuToWgs84(e, n);
+    return [g.lon_deg, g.lat_deg];
+  };
+
+  onMount(() => {
+    void loadLocality('palava');
+  });
+
+  onDestroy(() => {
+    engine.dispose();
+  });
 </script>
 
-<div class="shell">
-  <!-- Main full-bleed Map View canvas host (WebGL 2 / MapLibre GL JS 6.23 in Phase 2) -->
+<div class="shell" data-status={status} data-computing={computing ? 'true' : 'false'}>
   <section class="map-stage" aria-label="Map View">
-    <div class="canvas-host" data-canvas="maplibre-webgl2">
-      <div class="grid-backdrop"></div>
-      <div class="stage-status">
-        <span class="brand">LUNARIA</span>
-        <span class="sep">·</span>
-        <span>{activeLocality.name} / {activeLocality.landmark}</span>
-        <span class="badge">Phase 0 Shell</span>
-      </div>
-      <div class="center-callout">
-        <div class="callout-title">Map Canvas Host (WebGL 2 · MapLibre 6.23.0)</div>
-        <div class="callout-sub">
-          Contoured moonlight iso-zone renders here in Phase 2 ({body === 'moon' ? 'Moon' : 'Sun'} 0.0°–{altMaxDeg.toFixed(1)}°)
-        </div>
-      </div>
+    <MapView
+      {basemap}
+      {bounds}
+      {hillshade}
+      {contourRgba}
+      {contourWidth}
+      {contourHeight}
+      {landmarks}
+      {activeLandmarkId}
+      {candidates}
+      {selectedSpotIdx}
+      {camLonLat}
+      bodyAzDeg={bodyState ? (bodyState.azimuth_rad * 180) / Math.PI : null}
+      {hFovDeg}
+      {toLonLat}
+      oncamclick={handleCamClick}
+      onselectspot={selectCandidate}
+      onselectlandmark={(id) => {
+        activeLandmarkId = id;
+        void recomputeInverse();
+      }}
+    />
+
+    <!-- Top-left status pill -->
+    <div class="stage-status">
+      <span class="brand">LUNARIA</span>
+      <span class="sep">·</span>
+      <span>{activeLandmark ? activeLandmark.name : selectedSlug}</span>
+      {#if status === 'loading'}
+        <span class="badge">Loading pack…</span>
+      {:else if status === 'error'}
+        <span class="badge err">{errorMsg}</span>
+      {:else if computing}
+        <span class="badge">Computing…</span>
+      {/if}
     </div>
 
-    <!-- Bottom-left legend & required ČÚZK CC BY 4.0 attribution -->
+    <!-- Legend & required ČÚZK CC BY 4.0 attribution -->
     <div class="map-footer">
       <div class="legend">
         <span><i style="background: var(--accent-cyan)"></i>50% Viable</span>
         <span><i style="background: var(--accent-silver)"></i>70% Strong</span>
         <span><i style="background: var(--accent-moonlight)"></i>90% Prime</span>
       </div>
-      <div class="attribution">© ČÚZK (CC BY 4.0) · DMR 4G, DMP OK, ZABAGED®</div>
+      <div class="attribution">{CUZK_ATTRIBUTION}</div>
     </div>
 
-    <!-- Dedicated Unreal-style Camera PiP docked at bottom-right of map stage -->
-    <aside class={['camera-pip', pipExpanded && 'expanded']} aria-label="3D Telephoto Camera Viewfinder">
+    <!-- Bottom Time Scrubber Bar (auto-snaps to t*, manually scrubbable) -->
+    <TimeScrubber
+      {body}
+      {dayStartUtcMs}
+      {timeRelS}
+      {windowMinS}
+      {windowMaxS}
+      {snappedTRelS}
+      {bodyState}
+      ontimechange={(t) => {
+        timeRelS = t;
+        updateBodyState();
+      }}
+      onsnap={() => {
+        if (snappedTRelS !== null) {
+          timeRelS = snappedTRelS;
+          updateBodyState();
+        }
+      }}
+    />
+
+    <!-- Dedicated Unreal-style Camera PiP docked at bottom-right of map viewport (separate canvas host) -->
+    <aside
+      class={['camera-pip', pipExpanded && 'expanded']}
+      aria-label="3D Telephoto Camera Viewfinder"
+    >
       <div class="pip-header">
         <span class="mono pip-title">CAM_01 · {focalMm} mm · vFOV {vFovDeg.toFixed(2)}°</span>
-        <button
-          type="button"
-          class="pip-btn"
-          onclick={() => (pipExpanded = !pipExpanded)}
-        >
+        <button type="button" class="pip-btn" onclick={() => (pipExpanded = !pipExpanded)}>
           {pipExpanded ? 'Shrink' : 'Expand'}
         </button>
       </div>
       <div class="pip-canvas-host" data-canvas="three-webgpu">
         <div class="reticle-corners"></div>
         <div class="pip-placeholder">
-          <div class="pip-phase">Camera PiP Host (WebGPU · Three.js 0.188.0)</div>
-          <div class="mono pip-meta">{activeLocality.landmark} · {activeLocality.elevM} m</div>
+          <div class="pip-phase">
+            {activeLandmark ? activeLandmark.name : 'Select Landmark'}
+          </div>
+          {#if camTelemetry}
+            <div class="mono pip-meta">
+              {camTelemetry.distKm.toFixed(2)} km · BRG {camTelemetry.azDeg.toFixed(1)}°
+            </div>
+            <div class="mono pip-sub">
+              Target {camTelemetry.targetAltDeg.toFixed(2)}° · {body === 'moon' ? 'Moon' : 'Sun'}
+              {camTelemetry.scaleRatio.toFixed(2)}×
+            </div>
+          {:else}
+            <div class="mono pip-meta">Click map or ranked spot</div>
+          {/if}
+          <div class="pip-note">3D WebGPURenderer attaches in Phase 3</div>
         </div>
       </div>
     </aside>
 
     {#if !menuOpen}
-      <button type="button" class="menu-reopen" onclick={() => (menuOpen = true)}>
-        Menu
-      </button>
+      <button type="button" class="menu-reopen" onclick={() => (menuOpen = true)}>Menu</button>
     {/if}
   </section>
 
-  <!-- Fixed right-hand Moonlight Tactical Console menu (includes embedded 360° horizon profile) -->
   {#if menuOpen}
-    <aside class="control-rail" aria-label="Shot Planner Controls">
-      <header class="rail-header">
-        <div>
-          <div class="rail-brand">LUNARIA</div>
-          <div class="rail-sub">Moonlight Console</div>
-        </div>
-        <button type="button" class="ghost-btn" onclick={() => (menuOpen = false)} title="Collapse menu">
-          Hide
-        </button>
-      </header>
-
-      <div class="rail-section">
-        <label class="label" for="locality-select">Locality</label>
-        <select id="locality-select" class="input" bind:value={selectedSlug}>
-          {#each localities as loc (loc.slug)}
-            <option value={loc.slug}>{loc.name} — {loc.landmark}</option>
-          {/each}
-        </select>
-      </div>
-
-      <div class="rail-section">
-        <div class="label">Target Landmark</div>
-        <div class="landmark-card">
-          <span>{activeLocality.landmark}</span>
-          <span class="mono lunar">{activeLocality.elevM} m</span>
-        </div>
-      </div>
-
-      <div class="rail-section">
-        <div class="label">Celestial Body &amp; Date</div>
-        <div class="seg-row">
-          <button
-            type="button"
-            class={['seg-btn', body === 'moon' && 'active']}
-            onclick={() => (body = 'moon')}
-          >
-            Moon
-          </button>
-          <button
-            type="button"
-            class={['seg-btn', body === 'sun' && 'active']}
-            onclick={() => (body = 'sun')}
-          >
-            Sun
-          </button>
-        </div>
-        <input type="date" class="input mono" bind:value={dateStr} />
-      </div>
-
-      <div class="rail-section">
-        <div class="label-row">
-          <label class="label" for="alt-band">Horizon Alt Band</label>
-          <span class="mono lunar">0.0°–{altMaxDeg.toFixed(1)}°</span>
-        </div>
-        <input
-          id="alt-band"
-          type="range"
-          min="2"
-          max="10"
-          step="0.5"
-          bind:value={altMaxDeg}
-        />
-        <label class="toggle-row">
-          <input type="checkbox" bind:checked={trailsOnly} />
-          <span>Trails &amp; roads only (ZABAGED®)</span>
-        </label>
-      </div>
-
-      <div class="rail-section">
-        <div class="label-row">
-          <label class="label" for="focal-mm">Camera Lens (35 mm)</label>
-          <span class="mono lunar">{focalMm} mm</span>
-        </div>
-        <input
-          id="focal-mm"
-          type="range"
-          min="70"
-          max="600"
-          step="10"
-          bind:value={focalMm}
-        />
-      </div>
-
-      <!-- Embedded 360° Horizon Profile inside the right menu -->
-      <div class="rail-section horizon-panel">
-        <div class="label-row">
-          <span class="label">360° Horizon Profile</span>
-          <span class="mono muted">Phase 1–2</span>
-        </div>
-        <svg viewBox="0 0 260 76" class="horizon-svg" aria-label="360 degree horizon profile placeholder">
-          <line x1="0" y1="62" x2="260" y2="62" stroke="rgba(148,163,184,0.22)" />
-          <line x1="0" y1="36" x2="260" y2="36" stroke="rgba(147,197,253,0.14)" stroke-dasharray="3 3" />
-          <path
-            d="M0 62 L0 52 L28 48 L56 34 L82 46 L112 54 L144 42 L176 38 L208 50 L236 46 L260 52 L260 62 Z"
-            fill="rgba(56, 189, 248, 0.14)"
-            stroke="rgba(186, 230, 253, 0.72)"
-            stroke-width="1.25"
-          />
-          <circle cx="56" cy="30" r="3.5" fill={body === 'moon' ? '#fef3c7' : '#fde047'} />
-          <text x="2" y="73" fill="#94a3b8" font-size="9">0°N</text>
-          <text x="60" y="73" fill="#94a3b8" font-size="9">90°E</text>
-          <text x="120" y="73" fill="#94a3b8" font-size="9">180°S</text>
-          <text x="180" y="73" fill="#94a3b8" font-size="9">270°W</text>
-          <text x="234" y="73" fill="#94a3b8" font-size="9">360°</text>
-        </svg>
-      </div>
-
-      <div class="rail-section spots-panel">
-        <div class="label">Ranked Spots</div>
-        <div class="muted-note">Computed automatically once locality packs load in Phase 2.</div>
-      </div>
-    </aside>
+    <ControlRail
+      {selectedSlug}
+      {landmarks}
+      {activeLandmarkId}
+      {body}
+      {dateStr}
+      {altMinDeg}
+      {altMaxDeg}
+      {trailsOnly}
+      {basemap}
+      {focalMm}
+      {horizonProfile}
+      {bodyState}
+      targetAzDeg={camTelemetry ? camTelemetry.azDeg : null}
+      {candidates}
+      {selectedSpotIdx}
+      {dayStartUtcMs}
+      {backend}
+      {adapterName}
+      {computeMs}
+      {computing}
+      onclose={() => (menuOpen = false)}
+      onlocalitychange={(s) => void loadLocality(s)}
+      onlandmarkchange={(id) => {
+        activeLandmarkId = id;
+        void recomputeInverse();
+      }}
+      onbodychange={(b) => {
+        body = b;
+        void recomputeInverse();
+      }}
+      ondatechange={(d) => {
+        dateStr = d;
+        void recomputeInverse();
+      }}
+      onaltmaxchange={(v) => {
+        altMaxDeg = v;
+        void recomputeInverse();
+      }}
+      ontrailschange={(v) => {
+        trailsOnly = v;
+        void recomputeInverse();
+      }}
+      onbasemapchange={(k) => (basemap = k)}
+      onfocalchange={(mm) => (focalMm = mm)}
+      onselectspot={selectCandidate}
+    />
   {/if}
 </div>
 
@@ -218,23 +430,6 @@
     overflow: hidden;
   }
 
-  .canvas-host {
-    position: relative;
-    width: 100%;
-    height: 100%;
-    background: radial-gradient(circle at 38% 54%, #101d36 0%, #080e1c 52%, #050811 100%);
-  }
-
-  .grid-backdrop {
-    position: absolute;
-    inset: 0;
-    background-image:
-      linear-gradient(rgba(148, 163, 184, 0.06) 1px, transparent 1px),
-      linear-gradient(90deg, rgba(148, 163, 184, 0.06) 1px, transparent 1px);
-    background-size: 48px 48px;
-    pointer-events: none;
-  }
-
   .stage-status {
     position: absolute;
     top: 12px;
@@ -242,12 +437,13 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 7px 12px;
+    padding: 6px 12px;
     border-radius: 8px;
     background: var(--bg-panel);
     border: 1px solid var(--border-lunar);
     backdrop-filter: blur(10px);
     font-size: 12px;
+    z-index: 8;
   }
 
   .brand {
@@ -269,46 +465,28 @@
     font-size: 11px;
   }
 
-  .center-callout {
-    position: absolute;
-    top: 44%;
-    left: 50%;
-    transform: translate(-50%, -50%);
-    text-align: center;
-    padding: 14px 20px;
-    border-radius: 10px;
-    background: rgba(9, 14, 26, 0.72);
-    border: 1px dashed var(--border-lunar);
-    max-width: 90%;
-  }
-
-  .callout-title {
-    font-size: 13px;
-    font-weight: 600;
-    color: var(--text-lunar);
-  }
-
-  .callout-sub {
-    margin-top: 4px;
-    font-size: 12px;
-    color: var(--text-secondary);
+  .badge.err {
+    background: rgba(239, 68, 68, 0.2);
+    border-color: rgba(248, 113, 113, 0.5);
+    color: #fecaca;
   }
 
   .map-footer {
     position: absolute;
-    bottom: 12px;
+    bottom: 94px;
     left: 12px;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 5px;
     font-size: 11px;
     color: var(--text-secondary);
+    z-index: 8;
   }
 
   .legend {
     display: flex;
     gap: 10px;
-    padding: 5px 10px;
+    padding: 4px 10px;
     border-radius: 7px;
     background: var(--bg-panel);
     border: 1px solid var(--border-subtle);
@@ -330,23 +508,22 @@
   .attribution {
     padding: 3px 8px;
     border-radius: 5px;
-    background: rgba(5, 8, 17, 0.78);
+    background: rgba(5, 8, 17, 0.82);
     border: 1px solid var(--border-subtle);
     width: fit-content;
   }
 
-  /* Unreal-style Camera PiP docked at bottom-right of map viewport */
   .camera-pip {
     position: absolute;
     right: 14px;
     bottom: 14px;
-    width: 300px;
+    width: 306px;
     height: 208px;
     border-radius: 10px;
     overflow: hidden;
     background: rgba(6, 10, 20, 0.94);
     border: 1px solid var(--border-lunar);
-    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.65), 0 0 24px rgba(56, 189, 248, 0.12);
+    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.65), 0 0 24px rgba(56, 189, 248, 0.14);
     display: flex;
     flex-direction: column;
     transition: width 180ms ease, height 180ms ease;
@@ -399,7 +576,7 @@
   .reticle-corners {
     position: absolute;
     inset: 10px;
-    border: 1px solid rgba(186, 230, 253, 0.25);
+    border: 1px solid rgba(186, 230, 253, 0.28);
     pointer-events: none;
   }
 
@@ -410,13 +587,26 @@
 
   .pip-phase {
     font-size: 12px;
+    font-weight: 600;
     color: var(--text-primary);
   }
 
   .pip-meta {
-    margin-top: 3px;
+    margin-top: 4px;
     font-size: 11px;
     color: var(--accent-moonlight);
+  }
+
+  .pip-sub {
+    margin-top: 2px;
+    font-size: 11px;
+    color: var(--text-lunar);
+  }
+
+  .pip-note {
+    margin-top: 6px;
+    font-size: 10px;
+    color: var(--text-secondary);
   }
 
   .menu-reopen {
@@ -429,175 +619,6 @@
     border: 1px solid var(--border-lunar);
     font-size: 12px;
     cursor: pointer;
-  }
-
-  /* Fixed right-hand control menu rail */
-  .control-rail {
-    width: 300px;
-    flex-shrink: 0;
-    height: 100%;
-    background: var(--bg-panel);
-    border-left: 1px solid var(--border-lunar);
-    padding: 14px;
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-    overflow-y: auto;
-  }
-
-  .rail-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding-bottom: 10px;
-    border-bottom: 1px solid var(--border-subtle);
-  }
-
-  .rail-brand {
-    font-size: 14px;
-    font-weight: 700;
-    letter-spacing: 0.14em;
-    color: var(--text-lunar);
-  }
-
-  .rail-sub {
-    font-size: 11px;
-    color: var(--text-secondary);
-  }
-
-  .ghost-btn {
-    border: 1px solid var(--border-subtle);
-    background: transparent;
-    padding: 4px 8px;
-    border-radius: 6px;
-    font-size: 11px;
-    color: var(--text-secondary);
-    cursor: pointer;
-  }
-
-  .rail-section {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-
-  .label-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-  }
-
-  .label {
-    font-size: 11px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-    color: var(--text-secondary);
-  }
-
-  .lunar {
-    font-size: 12px;
-    color: var(--text-lunar);
-  }
-
-  .muted {
-    font-size: 11px;
-    color: var(--text-secondary);
-  }
-
-  .input {
-    width: 100%;
-    padding: 7px 9px;
-    border-radius: 7px;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-subtle);
-    font-size: 12px;
-  }
-
-  .landmark-card {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 8px 10px;
-    border-radius: 7px;
-    background: rgba(56, 189, 248, 0.08);
-    border: 1px solid var(--border-lunar);
-    font-size: 12px;
-  }
-
-  .seg-row {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 6px;
-  }
-
-  .seg-btn {
-    padding: 6px;
-    border-radius: 7px;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-subtle);
-    font-size: 12px;
-    cursor: pointer;
-  }
-
-  .seg-btn.active {
-    background: rgba(56, 189, 248, 0.18);
-    border-color: var(--accent-cyan);
-    color: var(--text-lunar);
-    font-weight: 600;
-  }
-
-  input[type='range'] {
-    width: 100%;
-    accent-color: var(--accent-cyan);
-  }
-
-  .toggle-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-size: 12px;
-    color: var(--text-primary);
-    cursor: pointer;
-    margin-top: 2px;
-  }
-
-  .horizon-panel {
-    padding: 10px;
-    border-radius: 8px;
-    background: rgba(5, 8, 17, 0.65);
-    border: 1px solid var(--border-subtle);
-  }
-
-  .horizon-svg {
-    width: 100%;
-    height: auto;
-    display: block;
-  }
-
-  .spots-panel {
-    padding-top: 8px;
-    border-top: 1px solid var(--border-subtle);
-  }
-
-  .muted-note {
-    font-size: 12px;
-    color: var(--text-secondary);
-    line-height: 1.45;
-  }
-
-  @media (max-width: 820px) {
-    .control-rail {
-      position: absolute;
-      right: 0;
-      top: 0;
-      z-index: 20;
-      width: min(300px, 88vw);
-    }
-
-    .camera-pip {
-      width: 240px;
-      height: 168px;
-    }
+    z-index: 12;
   }
 </style>

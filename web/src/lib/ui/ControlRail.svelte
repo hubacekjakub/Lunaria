@@ -1,0 +1,505 @@
+<script lang="ts">
+  import {
+    WALK_MASK,
+    type CandidateSpot,
+    type CelestialBody,
+    type ComputeBackend,
+    type HorizonProfile,
+    type LandmarkConfig,
+    type TopocentricState,
+  } from '../compute/types';
+  import type { BasemapKind } from '../map/cuzk-styles';
+  import HorizonChart from './HorizonChart.svelte';
+
+  interface Props {
+    selectedSlug: string;
+    landmarks: LandmarkConfig[];
+    activeLandmarkId: string;
+    body: CelestialBody;
+    dateStr: string;
+    altMinDeg: number;
+    altMaxDeg: number;
+    trailsOnly: boolean;
+    basemap: BasemapKind;
+    focalMm: number;
+    horizonProfile: HorizonProfile | null;
+    bodyState: TopocentricState | null;
+    targetAzDeg: number | null;
+    candidates: CandidateSpot[];
+    selectedSpotIdx: number | null;
+    dayStartUtcMs: number;
+    backend: ComputeBackend;
+    adapterName: string;
+    computeMs: number;
+    computing: boolean;
+    onclose: () => void;
+    onlocalitychange: (slug: string) => void;
+    onlandmarkchange: (id: string) => void;
+    onbodychange: (body: CelestialBody) => void;
+    ondatechange: (date: string) => void;
+    onaltmaxchange: (val: number) => void;
+    ontrailschange: (val: boolean) => void;
+    onbasemapchange: (kind: BasemapKind) => void;
+    onfocalchange: (mm: number) => void;
+    onselectspot: (idx: number) => void;
+  }
+
+  let {
+    selectedSlug,
+    landmarks,
+    activeLandmarkId,
+    body,
+    dateStr,
+    altMinDeg,
+    altMaxDeg,
+    trailsOnly,
+    basemap,
+    focalMm,
+    horizonProfile,
+    bodyState,
+    targetAzDeg,
+    candidates,
+    selectedSpotIdx,
+    dayStartUtcMs,
+    backend,
+    adapterName,
+    computeMs,
+    computing,
+    onclose,
+    onlocalitychange,
+    onlandmarkchange,
+    onbodychange,
+    ondatechange,
+    onaltmaxchange,
+    ontrailschange,
+    onbasemapchange,
+    onfocalchange,
+    onselectspot,
+  }: Props = $props();
+
+  const activeLandmark = $derived(
+    landmarks.find((l) => l.id === activeLandmarkId) ?? landmarks[0] ?? null
+  );
+
+  function fmtTime(tRelS: number): string {
+    const d = new Date(dayStartUtcMs + Math.round(tRelS) * 1000);
+    return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`;
+  }
+
+  function spotTag(mask: number): string {
+    if ((mask & WALK_MASK.ROAD_PATH) !== 0) return 'Trail';
+    if ((mask & WALK_MASK.FOREST_DENSE) !== 0) return 'Forest';
+    return 'Open';
+  }
+</script>
+
+<aside class="control-rail" aria-label="Shot Planner Controls">
+  <header class="rail-header">
+    <div>
+      <div class="rail-brand">LUNARIA</div>
+      <div class="rail-sub">Moonlight Console</div>
+    </div>
+    <button type="button" class="ghost-btn" onclick={onclose} title="Collapse menu">Hide</button>
+  </header>
+
+  <div class="backend-bar mono" data-testid="compute-backend">
+    <span class={['dot', backend === 'WebGPU' ? 'gpu' : 'cpu']}></span>
+    <span class="backend-name" title={adapterName}>{backend}</span>
+    <span class="backend-ms">{computing ? '…' : `${computeMs.toFixed(0)} ms`}</span>
+  </div>
+
+  <div class="rail-section">
+    <label class="label" for="locality-select">Locality</label>
+    <select
+      id="locality-select"
+      class="input"
+      value={selectedSlug}
+      onchange={(e) => onlocalitychange((e.currentTarget as HTMLSelectElement).value)}
+    >
+      <option value="palava">Pálava (Děvičky &amp; Děvín)</option>
+      <option value="prague" disabled>Prague — Vyšehrad (Phase 3)</option>
+      <option value="trosky" disabled>Trosky — Český ráj (Phase 3)</option>
+      <option value="landstejn" disabled>Landštejn (Phase 3)</option>
+    </select>
+  </div>
+
+  <div class="rail-section">
+    <label class="label" for="landmark-select">Target Landmark</label>
+    {#if landmarks.length > 0}
+      <select
+        id="landmark-select"
+        class="input"
+        value={activeLandmarkId}
+        onchange={(e) => onlandmarkchange((e.currentTarget as HTMLSelectElement).value)}
+      >
+        {#each landmarks as lm (lm.id)}
+          <option value={lm.id}>{lm.name} ({lm.top_elev_m.toFixed(0)} m)</option>
+        {/each}
+      </select>
+      {#if activeLandmark}
+        <div class="landmark-card">
+          <span>{activeLandmark.name}</span>
+          <span class="mono lunar">{activeLandmark.top_elev_m.toFixed(0)} m</span>
+        </div>
+      {/if}
+    {/if}
+  </div>
+
+  <div class="rail-section">
+    <div class="label">Celestial Body &amp; Date</div>
+    <div class="seg-row">
+      <button
+        type="button"
+        class={['seg-btn', body === 'moon' && 'active']}
+        onclick={() => onbodychange('moon')}
+      >
+        Moon
+      </button>
+      <button
+        type="button"
+        class={['seg-btn', body === 'sun' && 'active']}
+        onclick={() => onbodychange('sun')}
+      >
+        Sun
+      </button>
+    </div>
+    <input
+      type="date"
+      class="input mono"
+      value={dateStr}
+      onchange={(e) => ondatechange((e.currentTarget as HTMLInputElement).value)}
+    />
+  </div>
+
+  <div class="rail-section">
+    <div class="label-row">
+      <label class="label" for="alt-band">Horizon Alt Band</label>
+      <span class="mono lunar">{altMinDeg.toFixed(1)}°–{altMaxDeg.toFixed(1)}°</span>
+    </div>
+    <input
+      id="alt-band"
+      type="range"
+      min="2"
+      max="10"
+      step="0.5"
+      value={altMaxDeg}
+      oninput={(e) => onaltmaxchange(parseFloat((e.currentTarget as HTMLInputElement).value))}
+    />
+    <label class="toggle-row">
+      <input
+        id="trails-only"
+        type="checkbox"
+        checked={trailsOnly}
+        onchange={(e) => ontrailschange((e.currentTarget as HTMLInputElement).checked)}
+      />
+      <span>Trails &amp; roads only (ZABAGED®)</span>
+    </label>
+    <div class="seg-row">
+      <button
+        type="button"
+        class={['seg-btn', basemap === 'ztm' && 'active']}
+        onclick={() => onbasemapchange('ztm')}
+      >
+        ZTM Topo
+      </button>
+      <button
+        type="button"
+        class={['seg-btn', basemap === 'ortho' && 'active']}
+        onclick={() => onbasemapchange('ortho')}
+      >
+        Ortofoto
+      </button>
+    </div>
+  </div>
+
+  <div class="rail-section">
+    <div class="label-row">
+      <label class="label" for="focal-mm">Camera Lens (35 mm)</label>
+      <span class="mono lunar">{focalMm} mm</span>
+    </div>
+    <input
+      id="focal-mm"
+      type="range"
+      min="70"
+      max="600"
+      step="10"
+      value={focalMm}
+      oninput={(e) => onfocalchange(parseInt((e.currentTarget as HTMLInputElement).value, 10))}
+    />
+  </div>
+
+  <!-- Embedded 360° Horizon Profile inside the right menu -->
+  <HorizonChart profile={horizonProfile} {body} {bodyState} {targetAzDeg} />
+
+  <div class="rail-section spots-panel">
+    <div class="label-row">
+      <span class="label">Ranked Spots</span>
+      <span class="mono muted">{candidates.length} found</span>
+    </div>
+    {#if candidates.length === 0}
+      <div class="muted-note">No clear alignments in current horizon band / filter.</div>
+    {:else}
+      <div class="spot-list" data-testid="ranked-spots">
+        {#each candidates as spot, i (`${i}-${spot.e_m.toFixed(0)}-${spot.n_m.toFixed(0)}`)}
+          <button
+            type="button"
+            class={['spot-item', selectedSpotIdx === i && 'selected']}
+            onclick={() => onselectspot(i)}
+          >
+            <div class="spot-main">
+              <span class="spot-rank">#{i + 1}</span>
+              <span class="mono">{Math.round(spot.score * 100)}%</span>
+              <span class="spot-tag">{spotTag(spot.walk_mask)}</span>
+            </div>
+            <div class="spot-meta mono">
+              <span>{fmtTime(spot.t_rel_s)} UTC</span>
+              <span>{(spot.dist_m / 1000).toFixed(2)} km</span>
+            </div>
+          </button>
+        {/each}
+      </div>
+    {/if}
+  </div>
+</aside>
+
+<style>
+  .control-rail {
+    width: 300px;
+    flex-shrink: 0;
+    height: 100%;
+    background: var(--bg-panel);
+    border-left: 1px solid var(--border-lunar);
+    padding: 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+    overflow-y: auto;
+  }
+
+  .rail-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-bottom: 9px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .rail-brand {
+    font-size: 14px;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    color: var(--text-lunar);
+  }
+
+  .rail-sub {
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .backend-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    padding: 5px 8px;
+    border-radius: 6px;
+    background: rgba(5, 8, 17, 0.72);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+  }
+
+  .dot.gpu {
+    background: #38bdf8;
+    box-shadow: 0 0 8px #38bdf8;
+  }
+
+  .dot.cpu {
+    background: #fef3c7;
+  }
+
+  .backend-name {
+    color: var(--text-lunar);
+    flex: 1;
+  }
+
+  .backend-ms {
+    color: var(--text-secondary);
+  }
+
+  .ghost-btn {
+    border: 1px solid var(--border-subtle);
+    background: transparent;
+    padding: 4px 8px;
+    border-radius: 6px;
+    font-size: 11px;
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+
+  .rail-section {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .label-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .label {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-secondary);
+  }
+
+  .lunar {
+    font-size: 12px;
+    color: var(--text-lunar);
+  }
+
+  .muted {
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .input {
+    width: 100%;
+    padding: 6px 8px;
+    border-radius: 7px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    font-size: 12px;
+  }
+
+  .landmark-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 9px;
+    border-radius: 7px;
+    background: rgba(56, 189, 248, 0.08);
+    border: 1px solid var(--border-lunar);
+    font-size: 12px;
+  }
+
+  .seg-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+
+  .seg-btn {
+    padding: 5px 6px;
+    border-radius: 7px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  .seg-btn.active {
+    background: rgba(56, 189, 248, 0.18);
+    border-color: var(--accent-cyan);
+    color: var(--text-lunar);
+    font-weight: 600;
+  }
+
+  input[type='range'] {
+    width: 100%;
+    accent-color: var(--accent-cyan);
+  }
+
+  .toggle-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--text-primary);
+    cursor: pointer;
+    margin-top: 2px;
+  }
+
+  .spots-panel {
+    padding-top: 8px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .spot-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .spot-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 8px;
+    border-radius: 7px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    cursor: pointer;
+    font-size: 12px;
+    text-align: left;
+  }
+
+  .spot-item:hover {
+    border-color: var(--border-lunar);
+  }
+
+  .spot-item.selected {
+    background: rgba(56, 189, 248, 0.16);
+    border-color: var(--accent-moonlight);
+  }
+
+  .spot-main {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .spot-rank {
+    font-weight: 700;
+    color: var(--accent-moonlight);
+  }
+
+  .spot-tag {
+    font-size: 10px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: rgba(148, 163, 184, 0.15);
+    color: var(--text-secondary);
+  }
+
+  .spot-meta {
+    display: flex;
+    gap: 6px;
+    font-size: 10px;
+    color: var(--text-secondary);
+  }
+
+  .muted-note {
+    font-size: 11px;
+    color: var(--text-secondary);
+    line-height: 1.4;
+  }
+
+  @media (max-width: 820px) {
+    .control-rail {
+      position: absolute;
+      right: 0;
+      top: 0;
+      z-index: 20;
+      width: min(300px, 88vw);
+    }
+  }
+</style>
