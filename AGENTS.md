@@ -45,3 +45,4 @@ Portfolio-grade geospatial compute & graphics project (Rust backend/CLI + lightw
 - `cargo clippy --workspace --all-targets -- -D warnings`
 - `cargo bench -p terrain-core` (naive vs. max-mip pyramid latency)
 - `cd web && npm run check && npm run build`
+- `cd web && npm run test:e2e` (Playwright E2E tests for layout, attribution, and interactive flows)

@@ -6,6 +6,9 @@ web/node_modules
 web/dist
 web/src/lib/wasm-pkg
 web/.svelte-kit
+web/playwright-report
+web/test-results
+web/blob-report
 
 # Raw ČÚZK downloads and local tile caches (processed .lpk packs in web/public/packs/ ARE tracked)
 data/cache
