@@ -52,6 +52,34 @@ pub struct HorizonProfile {
     pub distances_m: Vec<f32>,
 }
 
+/// Conservative upper bound on apparent slope `(z_max - z_obs - c * d^2) / d` for `d ∈ [d_near, d_far]`.
+///
+/// Strictly monotonic-safe for both positive and negative slopes (`c = (1 - k) / (2 * R)`).
+#[inline]
+pub fn upper_bound_slope(
+    z_max: f32,
+    z_obs: f32,
+    d_near: f32,
+    d_far: f32,
+    refraction_k: f32,
+) -> f32 {
+    let d0 = d_near.max(0.01);
+    let d1 = d_far.max(d0);
+    let a = z_max - z_obs;
+    let c = (1.0 - refraction_k) / (2.0 * (EARTH_RADIUS_MEAN_M as f32));
+
+    let s0 = a / d0 - c * d0;
+    let s1 = a / d1 - c * d1;
+    let mut max_slope = s0.max(s1);
+    if a < 0.0 && c > 0.0 {
+        let d_crit = (-a / c).sqrt();
+        if d_crit > d0 && d_crit < d1 {
+            max_slope = max_slope.max(a / d_crit - c * d_crit);
+        }
+    }
+    max_slope
+}
+
 /// Conservative upper bound on `atan2(z_max - z_obs - c * d^2, d)` for `d ∈ [d_near, d_far]`.
 ///
 /// Handles both positive and negative slopes strictly without dropping distant drops or
@@ -64,29 +92,20 @@ pub fn upper_bound_apparent_alt_rad(
     d_far: f32,
     refraction_k: f32,
 ) -> f32 {
-    let d0 = d_near.max(0.01);
-    let d1 = d_far.max(d0);
-    let a = z_max - z_obs;
-    let c = (1.0 - refraction_k) / (2.0 * (EARTH_RADIUS_MEAN_M as f32));
+    upper_bound_slope(z_max, z_obs, d_near, d_far, refraction_k).atan()
+}
 
-    let slope = |d: f32| a / d - c * d;
-    let mut max_slope = slope(d0).max(slope(d1));
-    if a < 0.0 && c > 0.0 {
-        // Unique maximum of `a/d - c*d` for `a < 0` lies at `d_crit = sqrt(-a / c)`.
-        let d_crit = (-a / c).sqrt();
-        if d_crit > d0 && d_crit < d1 {
-            max_slope = max_slope.max(slope(d_crit));
-        }
-    }
-    max_slope.atan()
+/// Exact apparent slope `(z - z_obs + curvature_drop(d, k)) / d` (`tan(alt)`).
+#[inline]
+pub fn apparent_slope_f32(z: f32, z_obs: f32, d: f32, refraction_k: f32) -> f32 {
+    let d_safe = d.max(0.01);
+    (z - z_obs + curvature_drop_m_f32(d_safe, refraction_k)) / d_safe
 }
 
 /// Compute exact apparent elevation angle (radians) at distance `d`.
 #[inline]
 pub fn apparent_alt_rad_f32(z: f32, z_obs: f32, d: f32, refraction_k: f32) -> f32 {
-    let d_safe = d.max(0.01);
-    let dz = z - z_obs + curvature_drop_m_f32(d_safe, refraction_k);
-    dz.atan2(d_safe)
+    apparent_slope_f32(z, z_obs, d, refraction_k).atan()
 }
 
 /// Compute 360° horizon using naive linear stepping (reference implementation for benchmarks & tests).
@@ -207,7 +226,7 @@ pub fn compute_horizon_pyramid(
     for bin in 0..cfg.bins {
         let az = (bin as f32) * std::f32::consts::TAU / (cfg.bins as f32);
         let (dx, dy) = az.sin_cos();
-        let mut best_alt = -std::f32::consts::FRAC_PI_2;
+        let mut best_slope = f32::NEG_INFINITY;
         let mut best_dist = 0.0f32;
 
         let inner_exit = march_horizon_pyramid(
@@ -221,7 +240,7 @@ pub fn compute_horizon_pyramid(
             inner_start,
             cfg.max_range_m,
             cfg.refraction_k,
-            &mut best_alt,
+            &mut best_slope,
             &mut best_dist,
         );
 
@@ -239,13 +258,17 @@ pub fn compute_horizon_pyramid(
                     outer_start,
                     cfg.max_range_m,
                     cfg.refraction_k,
-                    &mut best_alt,
+                    &mut best_slope,
                     &mut best_dist,
                 );
             }
         }
 
-        elevations_rad[bin] = best_alt;
+        elevations_rad[bin] = if best_slope == f32::NEG_INFINITY {
+            -std::f32::consts::FRAC_PI_2
+        } else {
+            best_slope.atan()
+        };
         distances_m[bin] = best_dist;
     }
 
@@ -287,7 +310,7 @@ pub fn line_of_sight_pyramid(
     if t_max <= t_min {
         return true;
     }
-    let target_alt = apparent_alt_rad_f32(to_z_m, from_z_m, dist, refraction_k);
+    let target_slope = apparent_slope_f32(to_z_m, from_z_m, dist, refraction_k);
     let pyr = if include_canopy {
         &pack.inner.surface_pyramid
     } else {
@@ -303,7 +326,7 @@ pub fn line_of_sight_pyramid(
         dy,
         t_min,
         t_max,
-        target_alt,
+        target_slope,
         refraction_k,
     )
 }
@@ -324,7 +347,7 @@ pub fn sky_clearance_rad_pyramid(
     max_range_m: f32,
 ) -> f32 {
     let (dx, dy) = az_rad.sin_cos();
-    let mut best_alt = -std::f32::consts::FRAC_PI_2;
+    let mut best_slope = f32::NEG_INFINITY;
     let mut best_dist = 0.0f32;
     let inner_pyr = if include_canopy {
         &pack.inner.surface_pyramid
@@ -343,7 +366,7 @@ pub fn sky_clearance_rad_pyramid(
         start_offset_m.max(2.0 * pack.inner.header.cell_size_m),
         max_range_m,
         refraction_k,
-        &mut best_alt,
+        &mut best_slope,
         &mut best_dist,
     );
 
@@ -361,56 +384,97 @@ pub fn sky_clearance_rad_pyramid(
                 outer_start,
                 max_range_m,
                 refraction_k,
-                &mut best_alt,
+                &mut best_slope,
                 &mut best_dist,
             );
         }
     }
 
+    let best_alt = if best_slope == f32::NEG_INFINITY {
+        -std::f32::consts::FRAC_PI_2
+    } else {
+        best_slope.atan()
+    };
     body_alt_rad - best_alt
 }
 
-/// Ray-box intersection returning `(t_enter, t_exit)` for an axis-aligned 2D rectangle.
-/// Handles axis-parallel rays without `0.0 * INF = NaN`.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn intersect_ray_aabb(
+/// Precomputed axis-parallel-safe ray inverse direction components.
+#[derive(Clone, Copy)]
+struct RayInv {
     ox: f32,
     oy: f32,
     dx: f32,
     dy: f32,
-    min_x: f32,
-    max_x: f32,
-    min_y: f32,
-    max_y: f32,
-) -> (f32, f32) {
-    let (tmin_x, tmax_x) = if dx.abs() <= 1e-9 {
-        if ox >= min_x && ox <= max_x {
-            (f32::NEG_INFINITY, f32::INFINITY)
-        } else {
-            (f32::INFINITY, f32::NEG_INFINITY)
-        }
-    } else {
-        let inv = 1.0 / dx;
-        let t1 = (min_x - ox) * inv;
-        let t2 = (max_x - ox) * inv;
-        (t1.min(t2), t1.max(t2))
-    };
+    inv_dx: f32,
+    inv_dy: f32,
+    x_axis_parallel: bool,
+    y_axis_parallel: bool,
+}
 
-    let (tmin_y, tmax_y) = if dy.abs() <= 1e-9 {
-        if oy >= min_y && oy <= max_y {
-            (f32::NEG_INFINITY, f32::INFINITY)
-        } else {
-            (f32::INFINITY, f32::NEG_INFINITY)
+impl RayInv {
+    #[inline]
+    fn new(ox: f32, oy: f32, dx: f32, dy: f32) -> Self {
+        let x_axis_parallel = dx.abs() <= 1e-9;
+        let y_axis_parallel = dy.abs() <= 1e-9;
+        Self {
+            ox,
+            oy,
+            dx,
+            dy,
+            inv_dx: if x_axis_parallel { 0.0 } else { 1.0 / dx },
+            inv_dy: if y_axis_parallel { 0.0 } else { 1.0 / dy },
+            x_axis_parallel,
+            y_axis_parallel,
         }
-    } else {
-        let inv = 1.0 / dy;
-        let t1 = (min_y - oy) * inv;
-        let t2 = (max_y - oy) * inv;
-        (t1.min(t2), t1.max(t2))
-    };
+    }
 
-    (tmin_x.max(tmin_y), tmax_x.min(tmax_y))
+    #[inline]
+    fn exit_t(&self, min_x: f32, max_x: f32, min_y: f32, max_y: f32) -> f32 {
+        let tx = if self.x_axis_parallel {
+            f32::INFINITY
+        } else if self.dx > 0.0 {
+            (max_x - self.ox) * self.inv_dx
+        } else {
+            (min_x - self.ox) * self.inv_dx
+        };
+        let ty = if self.y_axis_parallel {
+            f32::INFINITY
+        } else if self.dy > 0.0 {
+            (max_y - self.oy) * self.inv_dy
+        } else {
+            (min_y - self.oy) * self.inv_dy
+        };
+        tx.min(ty)
+    }
+
+    #[inline]
+    fn intersect_aabb(&self, min_x: f32, max_x: f32, min_y: f32, max_y: f32) -> (f32, f32) {
+        let (tmin_x, tmax_x) = if self.x_axis_parallel {
+            if self.ox >= min_x && self.ox <= max_x {
+                (f32::NEG_INFINITY, f32::INFINITY)
+            } else {
+                (f32::INFINITY, f32::NEG_INFINITY)
+            }
+        } else {
+            let t1 = (min_x - self.ox) * self.inv_dx;
+            let t2 = (max_x - self.ox) * self.inv_dx;
+            (t1.min(t2), t1.max(t2))
+        };
+
+        let (tmin_y, tmax_y) = if self.y_axis_parallel {
+            if self.oy >= min_y && self.oy <= max_y {
+                (f32::NEG_INFINITY, f32::INFINITY)
+            } else {
+                (f32::INFINITY, f32::NEG_INFINITY)
+            }
+        } else {
+            let t1 = (min_y - self.oy) * self.inv_dy;
+            let t2 = (max_y - self.oy) * self.inv_dy;
+            (t1.min(t2), t1.max(t2))
+        };
+
+        (tmin_x.max(tmin_y), tmax_x.min(tmax_y))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -425,14 +489,11 @@ fn march_horizon_pyramid(
     t_start: f32,
     t_limit: f32,
     refraction_k: f32,
-    best_alt: &mut f32,
+    best_slope: &mut f32,
     best_dist: &mut f32,
 ) -> f32 {
-    let (grid_enter, grid_exit) = intersect_ray_aabb(
-        ox,
-        oy,
-        dx,
-        dy,
+    let ray = RayInv::new(ox, oy, dx, dy);
+    let (grid_enter, grid_exit) = ray.intersect_aabb(
         hdr.origin_e_m,
         hdr.max_e_m(),
         hdr.origin_n_m,
@@ -445,16 +506,18 @@ fn march_horizon_pyramid(
     }
 
     let cell = hdr.cell_size_m;
-    let max_lvl = pyr.max_level().min(6); // cap starting coarse level for balanced traversal
+    let inv_cell = 1.0 / cell;
+    let c_drop = (1.0 - refraction_k) / (2.0 * (EARTH_RADIUS_MEAN_M as f32));
+    let max_lvl = pyr.max_level().min(9);
     let mut lvl = max_lvl;
+    let w_f = hdr.width as f32;
+    let h_f = hdr.height as f32;
 
     while t < t_end {
         let eps = (cell * 1e-2).max(t * 1e-5);
-        let px = ox + t * dx;
-        let py = oy + t * dy;
-        let col_f = (px - hdr.origin_e_m) / cell;
-        let row_f = (py - hdr.origin_n_m) / cell;
-        if col_f < 0.0 || row_f < 0.0 || col_f >= hdr.width as f32 || row_f >= hdr.height as f32 {
+        let col_f = (ox + t * dx - hdr.origin_e_m) * inv_cell;
+        let row_f = (oy + t * dy - hdr.origin_n_m) * inv_cell;
+        if col_f < 0.0 || row_f < 0.0 || col_f >= w_f || row_f >= h_f {
             break;
         }
         let col = (col_f as u32).min(hdr.width - 1);
@@ -468,42 +531,60 @@ fn march_horizon_pyramid(
         let c1 = (c0 + span).min(hdr.width);
         let r1 = (r0 + span).min(hdr.height);
 
-        let b_min_x = hdr.origin_e_m + (c0 as f32) * cell;
-        let b_max_x = hdr.origin_e_m + (c1 as f32) * cell;
-        let b_min_y = hdr.origin_n_m + (r0 as f32) * cell;
-        let b_max_y = hdr.origin_n_m + (r1 as f32) * cell;
-
-        let (_, b_exit) = intersect_ray_aabb(ox, oy, dx, dy, b_min_x, b_max_x, b_min_y, b_max_y);
+        let b_exit = ray.exit_t(
+            hdr.origin_e_m + (c0 as f32) * cell,
+            hdr.origin_e_m + (c1 as f32) * cell,
+            hdr.origin_n_m + (r0 as f32) * cell,
+            hdr.origin_n_m + (r1 as f32) * cell,
+        );
         let t_next = b_exit.min(t_end);
         let z_max = pyr.get(lvl, bx, by);
 
+        let mut advance_and_promote = false;
         if z_max == f32::NEG_INFINITY {
-            // Empty nodata block — skip completely.
-            t = (t_next + eps).max(t + eps);
-            if lvl < max_lvl {
-                lvl += 1;
+            advance_and_promote = true;
+        } else {
+            let d0 = t.max(0.01);
+            let d1 = t_next.max(d0);
+            let a = z_max - oz;
+            let mut ub = (a / d0 - c_drop * d0).max(a / d1 - c_drop * d1);
+            if a < 0.0 && c_drop > 0.0 {
+                let d_crit = (-a / c_drop).sqrt();
+                if d_crit > d0 && d_crit < d1 {
+                    ub = ub.max(a / d_crit - c_drop * d_crit);
+                }
             }
-            continue;
+
+            if ub <= *best_slope {
+                advance_and_promote = true;
+            } else if lvl > 0 {
+                lvl -= 1;
+            } else {
+                // Leaf cell: front face (`t`) when above observer matches vertical walls/spires tightly.
+                let t_eval = (if a >= 0.0 { t } else { 0.5 * (d0 + d1) }).max(0.01);
+                let s = a / t_eval - c_drop * t_eval;
+                if s > *best_slope {
+                    *best_slope = s;
+                    *best_dist = t_eval;
+                }
+                advance_and_promote = true;
+            }
         }
 
-        let ub = upper_bound_apparent_alt_rad(z_max, oz, t, t_next.max(t), refraction_k);
-        if ub <= *best_alt {
-            // Entire block lies below current horizon — skip completely and try stepping coarser.
-            t = (t_next + eps).max(t + eps);
-            if lvl < max_lvl {
-                lvl += 1;
+        if advance_and_promote {
+            let next_t = (t_next + eps).max(t + eps);
+            t = next_t;
+            // Promote level whenever the ray exits across the current block's aligned parent boundary.
+            if lvl < max_lvl && t < t_end {
+                let nc = (((ox + t * dx - hdr.origin_e_m) * inv_cell).max(0.0) as u32)
+                    .min(hdr.width - 1);
+                let nr = (((oy + t * dy - hdr.origin_n_m) * inv_cell).max(0.0) as u32)
+                    .min(hdr.height - 1);
+                if (nc >> (lvl + 1)) != (col >> (lvl + 1)) || (nr >> (lvl + 1)) != (row >> (lvl + 1))
+                {
+                    lvl += 1;
+                }
             }
-        } else if lvl > 0 {
-            lvl -= 1;
-        } else {
-            // Leaf cell (level 0): use front face (`t`) when above observer so vertical spires/walls match exactly.
-            let t_eval = if z_max >= oz { t } else { 0.5 * (t + t_next.max(t)) };
-            let alt = apparent_alt_rad_f32(z_max, oz, t_eval, refraction_k);
-            if alt > *best_alt {
-                *best_alt = alt;
-                *best_dist = t_eval;
-            }
-            t = (t_next + eps).max(t + eps);
         }
     }
 
@@ -521,14 +602,11 @@ fn ray_blocked_pyramid(
     dy: f32,
     t_start: f32,
     t_limit: f32,
-    target_alt: f32,
+    target_slope: f32,
     refraction_k: f32,
 ) -> bool {
-    let (grid_enter, grid_exit) = intersect_ray_aabb(
-        ox,
-        oy,
-        dx,
-        dy,
+    let ray = RayInv::new(ox, oy, dx, dy);
+    let (grid_enter, grid_exit) = ray.intersect_aabb(
         hdr.origin_e_m,
         hdr.max_e_m(),
         hdr.origin_n_m,
@@ -541,16 +619,18 @@ fn ray_blocked_pyramid(
     }
 
     let cell = hdr.cell_size_m;
-    let max_lvl = pyr.max_level().min(6);
+    let inv_cell = 1.0 / cell;
+    let c_drop = (1.0 - refraction_k) / (2.0 * (EARTH_RADIUS_MEAN_M as f32));
+    let max_lvl = pyr.max_level().min(9);
     let mut lvl = max_lvl;
+    let w_f = hdr.width as f32;
+    let h_f = hdr.height as f32;
 
     while t < t_end {
         let eps = (cell * 1e-2).max(t * 1e-5);
-        let px = ox + t * dx;
-        let py = oy + t * dy;
-        let col_f = (px - hdr.origin_e_m) / cell;
-        let row_f = (py - hdr.origin_n_m) / cell;
-        if col_f < 0.0 || row_f < 0.0 || col_f >= hdr.width as f32 || row_f >= hdr.height as f32 {
+        let col_f = (ox + t * dx - hdr.origin_e_m) * inv_cell;
+        let row_f = (oy + t * dy - hdr.origin_n_m) * inv_cell;
+        if col_f < 0.0 || row_f < 0.0 || col_f >= w_f || row_f >= h_f {
             break;
         }
         let col = (col_f as u32).min(hdr.width - 1);
@@ -564,11 +644,7 @@ fn ray_blocked_pyramid(
         let c1 = (c0 + span).min(hdr.width);
         let r1 = (r0 + span).min(hdr.height);
 
-        let (_, b_exit) = intersect_ray_aabb(
-            ox,
-            oy,
-            dx,
-            dy,
+        let b_exit = ray.exit_t(
             hdr.origin_e_m + (c0 as f32) * cell,
             hdr.origin_e_m + (c1 as f32) * cell,
             hdr.origin_n_m + (r0 as f32) * cell,
@@ -577,28 +653,46 @@ fn ray_blocked_pyramid(
         let t_next = b_exit.min(t_end);
         let z_max = pyr.get(lvl, bx, by);
 
+        let mut advance_and_promote = false;
         if z_max == f32::NEG_INFINITY {
-            t = (t_next + eps).max(t + eps);
-            if lvl < max_lvl {
-                lvl += 1;
+            advance_and_promote = true;
+        } else {
+            let d0 = t.max(0.01);
+            let d1 = t_next.max(d0);
+            let a = z_max - oz;
+            let mut ub = (a / d0 - c_drop * d0).max(a / d1 - c_drop * d1);
+            if a < 0.0 && c_drop > 0.0 {
+                let d_crit = (-a / c_drop).sqrt();
+                if d_crit > d0 && d_crit < d1 {
+                    ub = ub.max(a / d_crit - c_drop * d_crit);
+                }
             }
-            continue;
+
+            if ub <= target_slope {
+                advance_and_promote = true;
+            } else if lvl > 0 {
+                lvl -= 1;
+            } else {
+                let t_eval = (if a >= 0.0 { t } else { 0.5 * (d0 + d1) }).max(0.01);
+                if a / t_eval - c_drop * t_eval > target_slope {
+                    return true;
+                }
+                advance_and_promote = true;
+            }
         }
 
-        let ub = upper_bound_apparent_alt_rad(z_max, oz, t, t_next.max(t), refraction_k);
-        if ub <= target_alt {
+        if advance_and_promote {
             t = (t_next + eps).max(t + eps);
-            if lvl < max_lvl {
-                lvl += 1;
+            if lvl < max_lvl && t < t_end {
+                let nc = (((ox + t * dx - hdr.origin_e_m) * inv_cell).max(0.0) as u32)
+                    .min(hdr.width - 1);
+                let nr = (((oy + t * dy - hdr.origin_n_m) * inv_cell).max(0.0) as u32)
+                    .min(hdr.height - 1);
+                if (nc >> (lvl + 1)) != (col >> (lvl + 1)) || (nr >> (lvl + 1)) != (row >> (lvl + 1))
+                {
+                    lvl += 1;
+                }
             }
-        } else if lvl > 0 {
-            lvl -= 1;
-        } else {
-            let t_eval = if z_max >= oz { t } else { 0.5 * (t + t_next.max(t)) };
-            if apparent_alt_rad_f32(z_max, oz, t_eval, refraction_k) > target_alt {
-                return true;
-            }
-            t = (t_next + eps).max(t + eps);
         }
     }
 

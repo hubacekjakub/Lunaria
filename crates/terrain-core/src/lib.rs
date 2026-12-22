@@ -9,8 +9,9 @@ pub mod pyramid;
 pub mod synthetic;
 
 pub use horizon::{
-    apparent_alt_rad_f32, compute_horizon_naive, compute_horizon_pyramid, line_of_sight_pyramid,
-    sky_clearance_rad_pyramid, upper_bound_apparent_alt_rad, HorizonConfig, HorizonProfile,
+    apparent_alt_rad_f32, apparent_slope_f32, compute_horizon_naive, compute_horizon_pyramid,
+    line_of_sight_pyramid, sky_clearance_rad_pyramid, upper_bound_apparent_alt_rad,
+    upper_bound_slope, HorizonConfig, HorizonProfile,
 };
 pub use inverse::{
     angular_diff_rad, solve_inverse_grid, solve_reverse_ray_1d, CandidateSpot, InverseGridResult,
