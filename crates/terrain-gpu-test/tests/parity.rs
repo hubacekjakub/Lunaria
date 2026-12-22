@@ -473,8 +473,8 @@ fn wgsl_parity_horizon_and_inverse_synthetic_and_palava() {
     let cpu_h = compute_horizon_pyramid(&synth, 0.0, 0.0, hcfg);
     let (gpu_elev, _) = run_horizon_gpu(&device, &queue, &synth, 0.0, 0.0, hcfg);
     let mut max_h_diff_deg = 0.0f32;
-    for i in 0..hcfg.bins {
-        let diff = (cpu_h.elevations_rad[i] - gpu_elev[i]).to_degrees().abs();
+    for (&ce, &ge) in cpu_h.elevations_rad.iter().zip(gpu_elev.iter()).take(hcfg.bins) {
+        let diff = (ce - ge).to_degrees().abs();
         max_h_diff_deg = max_h_diff_deg.max(diff);
     }
     println!("  [synthetic horizon_360] max diff = {max_h_diff_deg:.6}° (limit 0.02°)");
@@ -536,8 +536,8 @@ fn wgsl_parity_horizon_and_inverse_synthetic_and_palava() {
         let cpu_ph = compute_horizon_pyramid(&palava, 2500.0, -1800.0, pcfg);
         let (gpu_pe, _) = run_horizon_gpu(&device, &queue, &palava, 2500.0, -1800.0, pcfg);
         let mut max_ph_diff = 0.0f32;
-        for i in 0..pcfg.bins {
-            max_ph_diff = max_ph_diff.max((cpu_ph.elevations_rad[i] - gpu_pe[i]).to_degrees().abs());
+        for (&ce, &ge) in cpu_ph.elevations_rad.iter().zip(gpu_pe.iter()).take(pcfg.bins) {
+            max_ph_diff = max_ph_diff.max((ce - ge).to_degrees().abs());
         }
         println!("  [palava horizon_360 45km] max diff = {max_ph_diff:.6}° (limit 0.02°)");
         assert!(max_ph_diff <= 0.02, "palava horizon diff {max_ph_diff}° > 0.02°");
