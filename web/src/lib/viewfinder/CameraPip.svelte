@@ -24,6 +24,7 @@
     targetEnu: { e: number; n: number; gz: number; targetZ: number } | null;
     targetPatch: TargetPatchData | null;
     camEnu: { e: number; n: number; gz: number } | null;
+    camLonLat: [number, number] | null;
     camTelemetry: CamTelemetry | null;
     focalMm: number;
     bodyState: TopocentricState | null;
@@ -41,6 +42,7 @@
     targetEnu,
     targetPatch,
     camEnu,
+    camLonLat,
     camTelemetry,
     focalMm,
     bodyState,
@@ -66,6 +68,11 @@
 
   const vFovDeg = $derived((2 * Math.atan(24 / (2 * focalMm)) * 180) / Math.PI);
   const focalPresets = [70, 200, 300, 600];
+  const googleMapsUrl = $derived(
+    camLonLat
+      ? `https://www.google.com/maps/search/?api=1&query=${camLonLat[1].toFixed(6)},${camLonLat[0].toFixed(6)}`
+      : null
+  );
 
   onMount(() => {
     if (!canvasEl || !hostEl) return;
@@ -141,6 +148,18 @@
   <div class="pip-header">
     <span class="mono pip-title">CAM_01 · {focalMm} mm · vFOV {vFovDeg.toFixed(2)}°</span>
     <div class="pip-actions">
+      {#if googleMapsUrl}
+        <a
+          class="pip-btn maps-pip-btn"
+          data-testid="pip-google-maps"
+          href={googleMapsUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          title="Open selected camera spot in Google Maps"
+        >
+          Maps ↗
+        </a>
+      {/if}
       <button
         type="button"
         class={['pip-btn', showHorizonLine && 'active']}
@@ -255,6 +274,14 @@
     color: var(--text-lunar);
     border-color: var(--border-lunar);
     background: rgba(56, 189, 248, 0.14);
+  }
+
+  .maps-pip-btn {
+    text-decoration: none;
+    color: var(--accent-moonlight);
+    display: inline-flex;
+    align-items: center;
+    white-space: nowrap;
   }
 
   .pip-canvas-host {

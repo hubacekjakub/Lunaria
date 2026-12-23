@@ -83,6 +83,17 @@ test.describe('Lunaria Phase 5 — Real Dates, Calendar, Horizon Timeline & Dual
     await expect(horizonSvg).toBeVisible();
     await expect(page.getByTestId('ranked-spots').locator('button')).toHaveCount(5);
 
+    // 1-click "Open in Google Maps" links expose exact picked camera coordinates.
+    const gmapsHrefRe = /^https:\/\/www\.google\.com\/maps\/search\/\?api=1&query=\d+\.\d+,\d+\.\d+$/;
+    const railMaps = page.getByTestId('open-google-maps');
+    const pipMaps = page.getByTestId('pip-google-maps');
+    await expect(railMaps).toBeVisible();
+    await expect(railMaps).toHaveAttribute('target', '_blank');
+    await expect(railMaps).toHaveAttribute('href', gmapsHrefRe);
+    await expect(pipMaps).toBeVisible();
+    await expect(pipMaps).toHaveAttribute('target', '_blank');
+    await expect(pipMaps).toHaveAttribute('href', gmapsHrefRe);
+
     // Hard Architectural Boundary #1: separate non-nested canvas hosts.
     expect(await mapHost.locator('[data-canvas="three-webgpu"]').count()).toBe(0);
 

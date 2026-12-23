@@ -27,6 +27,7 @@
     targetAzDeg: number | null;
     candidates: CandidateSpot[];
     selectedSpotIdx: number | null;
+    camLonLat: [number, number] | null;
     dayStartUtcMs: number;
     backend: ComputeBackend;
     adapterName: string;
@@ -60,6 +61,7 @@
     targetAzDeg,
     candidates,
     selectedSpotIdx,
+    camLonLat,
     dayStartUtcMs,
     backend,
     adapterName,
@@ -79,6 +81,12 @@
 
   const activeLandmark = $derived(
     landmarks.find((l) => l.id === activeLandmarkId) ?? landmarks[0] ?? null
+  );
+
+  const googleMapsUrl = $derived(
+    camLonLat
+      ? `https://www.google.com/maps/search/?api=1&query=${camLonLat[1].toFixed(6)},${camLonLat[0].toFixed(6)}`
+      : null
   );
 
   function fmtTime(tRelS: number): string {
@@ -244,6 +252,23 @@
         {/if}
       </span>
     </div>
+    {#if camLonLat && googleMapsUrl}
+      <div class="selected-spot-bar">
+        <span class="mono coord-readout" title="Selected camera GPS coordinates (WGS84)">
+          {camLonLat[1].toFixed(5)}, {camLonLat[0].toFixed(5)}
+        </span>
+        <a
+          class="maps-link"
+          data-testid="open-google-maps"
+          href={googleMapsUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          title="Open selected camera spot in Google Maps"
+        >
+          Google Maps ↗
+        </a>
+      </div>
+    {/if}
     {#if candidates.length === 0}
       <div class="muted-note">
         {computing ? 'Scanning terrain alignments…' : 'No clear alignments in current horizon band / filter.'}
@@ -476,6 +501,43 @@
   .spots-panel {
     padding-top: 8px;
     border-top: 1px solid var(--border-subtle);
+  }
+
+  .selected-spot-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 5px 8px;
+    border-radius: 7px;
+    background: rgba(5, 8, 17, 0.72);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .coord-readout {
+    font-size: 10.5px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .maps-link {
+    flex-shrink: 0;
+    padding: 2px 7px;
+    border-radius: 5px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--accent-moonlight);
+    background: rgba(56, 189, 248, 0.14);
+    border: 1px solid rgba(56, 189, 248, 0.42);
+    text-decoration: none;
+    white-space: nowrap;
+  }
+
+  .maps-link:hover {
+    border-color: var(--accent-moonlight);
+    background: rgba(56, 189, 248, 0.24);
   }
 
   .spot-list {

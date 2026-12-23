@@ -661,6 +661,7 @@
       {targetEnu}
       {targetPatch}
       {camEnu}
+      {camLonLat}
       {camTelemetry}
       {focalMm}
       {bodyState}
@@ -717,6 +718,7 @@
       targetAzDeg={camTelemetry ? camTelemetry.azDeg : null}
       {candidates}
       {selectedSpotIdx}
+      {camLonLat}
       {dayStartUtcMs}
       {backend}
       {adapterName}
