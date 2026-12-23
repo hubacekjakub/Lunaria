@@ -126,7 +126,13 @@ test.describe('Lunaria Moonlight Tactical Console (Phase 2)', () => {
     await waitReady(page);
 
     // Expand / shrink PiP & hide / reopen right menu.
+    // Expand / shrink PiP & verify no overlap with time scrubber when expanded.
     const cameraPip = page.locator('aside[aria-label="3D Telephoto Camera Viewfinder"]');
+    const pipCanvas = cameraPip.locator('[data-canvas="three-webgpu"] canvas');
+    await expect(pipCanvas).toBeVisible();
+    const pipCanvasBox = await pipCanvas.boundingBox();
+    expect(pipCanvasBox && pipCanvasBox.width > 100 && pipCanvasBox.height > 80).toBeTruthy();
+
     const timeScrubber = page.getByTestId('time-scrubber');
     await cameraPip.getByRole('button', { name: 'Expand' }).click();
     await expect(cameraPip).toHaveClass(/expanded/);
@@ -145,5 +151,20 @@ test.describe('Lunaria Moonlight Tactical Console (Phase 2)', () => {
     await expect(page.locator('aside[aria-label="Shot Planner Controls"]')).toBeHidden();
     await page.getByRole('button', { name: 'Menu' }).click();
     await expect(page.locator('aside[aria-label="Shot Planner Controls"]')).toBeVisible();
+  });
+
+  test('switches locality to Trosky and updates landmark, 3D viewfinder, and ranked spots', async ({
+    page,
+  }) => {
+    await mockExternalTiles(page);
+    await page.goto('/');
+    await waitReady(page);
+
+    await page.locator('#locality-select').selectOption('trosky');
+    await waitReady(page);
+
+    await expect(page.locator('.stage-status')).toContainText('Hrad Trosky');
+    await expect(page.locator('.pip-telemetry .lm')).toContainText('Hrad Trosky');
+    await expect(page.getByTestId('ranked-spots').locator('button').first()).toBeVisible();
   });
 });
