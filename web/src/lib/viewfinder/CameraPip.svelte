@@ -96,7 +96,7 @@
     lastTerrainRef = terrain;
     const pads = landmarks.map((lm) => {
       const enu = toEnu(lm.lat_deg, lm.lon_deg);
-      return { e: enu.east_m, n: enu.north_m, radiusM: 75 };
+      return { e: enu.east_m, n: enu.north_m, radiusM: 140 };
     });
     controller.setTerrain(terrain, pads);
   });
@@ -159,7 +159,7 @@
   </div>
 
   <div class="pip-canvas-host" bind:this={hostEl} data-canvas="three-webgpu">
-    <canvas bind:this={canvasEl} class="pip-canvas"></canvas>
+    <canvas bind:this={canvasEl} class="pip-canvas" style:opacity={camEnu ? 1 : 0}></canvas>
 
     <!-- Unreal-style viewfinder reticle chrome -->
     <div class="reticle-corners" aria-hidden="true"></div>

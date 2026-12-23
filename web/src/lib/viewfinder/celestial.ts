@@ -74,8 +74,8 @@ export function buildCelestialRig(): CelestialBundle {
   const horizMix = pow(clamp(float(1.0).sub(h), 0.0001, 1.0), 2.4);
   const sunGlow = pow(clamp(dot(viewDir, uBodyDir), 0.0001, 1.0), mix(float(18.0), float(10.0), uIsSun));
 
-  const nightZenith = vec3(0.002, 0.006, 0.020);
-  const nightHorizon = vec3(0.012, 0.026, 0.058);
+  const nightZenith = vec3(0.004, 0.010, 0.028);
+  const nightHorizon = vec3(0.022, 0.044, 0.088);
   const duskZenith = vec3(0.010, 0.022, 0.062);
   const duskHorizon = vec3(0.140, 0.065, 0.042);
 

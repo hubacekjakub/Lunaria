@@ -241,6 +241,10 @@
       selectedSlug = slug;
       landmarks = info.metadata.landmarks;
       activeLandmarkId = info.metadata.landmarks[0]?.id ?? '';
+      camLonLat = null;
+      camEnu = null;
+      selectedSpotIdx = null;
+      horizonProfile = null;
       bounds = info.bounds;
       hillshade = info.hillshade;
       viewfinderTerrain = engine.getViewfinderTerrain(8, 8);

@@ -9,7 +9,7 @@ import {
   type UniformNode,
   type Vector2,
 } from 'three/webgpu';
-import { positionLocal, vec3 } from 'three/tsl';
+import { attribute, float, positionLocal, smoothstep, sqrt, vec3 } from 'three/tsl';
 import { WALK_MASK, type HorizonProfile, type LandmarkConfig, type TargetPatchData, type ViewfinderTerrainData } from '../compute/types';
 
 export const EARTH_RADIUS_M = 6_371_000.0;
@@ -23,13 +23,25 @@ export type CamXZUniform = UniformNode<'vec2', Vector2>;
  */
 export function applyCurvaturePositionNode(
   mat: MeshStandardNodeMaterial,
-  camXZ: CamXZUniform
+  camXZ: CamXZUniform,
+  withCanopyFade = false
 ): void {
   const dx = positionLocal.x.sub(camXZ.x);
   const dz = positionLocal.z.sub(camXZ.y);
   const d2 = dx.mul(dx).add(dz.mul(dz));
   const drop = d2.mul(-CURVATURE_COEFF);
-  mat.positionNode = positionLocal.add(vec3(0, drop, 0));
+  if (withCanopyFade) {
+    // Keep camera clear of steep 40 m foreground slopes (20–120 m) and coarse canopy (250–450 m).
+    const dist = sqrt(d2.add(1.0));
+    const nearClear = float(1.0).sub(smoothstep(20.0, 120.0, dist)).mul(-6.0);
+    const canopyFade = smoothstep(250.0, 450.0, dist);
+    const canopyH = attribute('canopy', 'float');
+    mat.positionNode = positionLocal.add(
+      vec3(0, drop.add(nearClear).add(canopyH.mul(canopyFade)), 0)
+    );
+  } else {
+    mat.positionNode = positionLocal.add(vec3(0, drop, 0));
+  }
 }
 
 function buildGridGeometry(
@@ -39,7 +51,8 @@ function buildGridGeometry(
   originN: number,
   cellM: number,
   sampleY: (col: number, row: number) => number,
-  sampleColor?: (col: number, row: number, y: number) => [number, number, number]
+  sampleColor?: (col: number, row: number, y: number) => [number, number, number],
+  skipQuad?: (col: number, row: number) => boolean
 ): BufferGeometry {
   const count = w * h;
   const positions = new Float32Array(count * 3);
@@ -84,6 +97,7 @@ function buildGridGeometry(
   let k = 0;
   for (let r = 0; r < h - 1; r++) {
     for (let c = 0; c < w - 1; c++) {
+      if (skipQuad && skipQuad(c, r)) continue;
       const a = r * w + c;
       const b = a + 1;
       const d = (r + 1) * w + c;
@@ -103,7 +117,7 @@ function buildGridGeometry(
   if (colors) {
     geo.setAttribute('color', new BufferAttribute(colors, 3));
   }
-  geo.setIndex(new BufferAttribute(indices, 1));
+  geo.setIndex(new BufferAttribute(k === indices.length ? indices : indices.subarray(0, k), 1));
   geo.computeVertexNormals();
   return geo;
 }
@@ -138,6 +152,7 @@ export function buildTerrainMeshes(
   }
   const spanZ = Math.max(40, maxZ - minZ);
 
+  const innerCanopyAttr = new Float32Array(innerW * innerH);
   const innerGeo = buildGridGeometry(
     innerW,
     innerH,
@@ -156,8 +171,12 @@ export function buildTerrainMeshes(
         const dn = n - pad.n;
         return de * de + dn * dn <= pad.radiusM * pad.radiusM;
       });
-      const canopy = inPad || (innerWalk[idx] & WALK_MASK.WATER) !== 0 ? 0 : innerCanopy[idx];
-      return z + canopy;
+      const isForest = (innerWalk[idx] & WALK_MASK.FOREST_DENSE) !== 0;
+      const isWater = (innerWalk[idx] & WALK_MASK.WATER) !== 0;
+      // Only add gentle capped forest canopy on the coarse 40 m mesh; never smear urban buildings across streets.
+      const canopy = inPad || isWater || !isForest ? 0 : Math.min(12.0, innerCanopy[idx]);
+      innerCanopyAttr[idx] = canopy;
+      return z;
     },
     (c, r, y) => {
       const idx = r * innerW + c;
@@ -176,6 +195,7 @@ export function buildTerrainMeshes(
       return [0.15 + normH * 0.18, 0.21 + normH * 0.20, 0.30 + normH * 0.22];
     }
   );
+  innerGeo.setAttribute('canopy', new BufferAttribute(innerCanopyAttr, 1));
 
   const innerMat = new MeshStandardNodeMaterial({
     vertexColors: true,
@@ -183,7 +203,7 @@ export function buildTerrainMeshes(
     metalness: 0.02,
     side: DoubleSide,
   });
-  applyCurvaturePositionNode(innerMat, camXZ);
+  applyCurvaturePositionNode(innerMat, camXZ, true);
   const innerMesh = new Mesh(innerGeo, innerMat);
   innerMesh.receiveShadow = true;
   innerMesh.frustumCulled = false;
@@ -212,9 +232,22 @@ export function buildTerrainMeshes(
         if (!Number.isFinite(z)) return NaN;
         const e = oOrgE + (c + 0.5) * oCell;
         const n = oOrgN + (r + 0.5) * oCell;
-        // Slightly depress outer ring directly underneath the inner high-res terrain to eliminate z-fighting.
-        const insideInner = e > inMinE && e < inMaxE && n > inMinN && n < inMaxN;
-        return insideInner ? z - 25 : z;
+        // Depress strictly interior boundary-skirt vertices so zero overhang sits over deep inner valleys.
+        const deepInside =
+          e > inMinE + oCell && e < inMaxE - oCell && n > inMinN + oCell && n < inMaxN - oCell;
+        return deepInside ? z - 500 : z;
+      },
+      undefined,
+      (c, r) => {
+        const e = oOrgE + (c + 1.0) * oCell;
+        const n = oOrgN + (r + 1.0) * oCell;
+        // Cut clean interior hole where high-res innerMesh covers the terrain completely.
+        return (
+          e > inMinE + innerCellM &&
+          e < inMaxE - innerCellM &&
+          n > inMinN + innerCellM &&
+          n < inMaxN - innerCellM
+        );
       }
     );
 
