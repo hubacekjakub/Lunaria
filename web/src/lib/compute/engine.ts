@@ -13,8 +13,10 @@ import type {
   InverseResult,
   LoadedLocalityInfo,
   PackMetadata,
+  TargetPatchData,
   TopocentricState,
   TrackSample,
+  ViewfinderTerrainData,
 } from './types';
 import { WebGpuComputeRunner } from './webgpu-runner';
 
@@ -28,6 +30,8 @@ export class LunariaComputeEngine {
     { resolve: (v: unknown) => void; reject: (e: Error) => void }
   >();
   private initialized = false;
+  private lastPackBuf: ArrayBuffer | null = null;
+  private lastHillshadeStride = 4;
   public backend: ComputeBackend = 'WASM CPU';
   public adapterName = 'WASM CPU Worker';
 
@@ -72,6 +76,8 @@ export class LunariaComputeEngine {
       throw new Error(`Failed to fetch locality pack ${url} (HTTP ${resp.status})`);
     }
     const arrayBuf = await resp.arrayBuffer();
+    this.lastPackBuf = arrayBuf;
+    this.lastHillshadeStride = hillshadeStride;
     const bytes = new Uint8Array(arrayBuf);
 
     // Always instantiate a local WASM engine for fast boundary math, ephemeris tracks & hillshade.
@@ -152,6 +158,60 @@ export class LunariaComputeEngine {
     return this.reqEngine().walk_mask_at(eastM, northM);
   }
 
+  getViewfinderTerrain(innerStride = 8, outerStride = 8): ViewfinderTerrainData {
+    const e = this.reqEngine();
+    const rawIw = e.inner_width();
+    const rawIh = e.inner_height();
+    const rawICell = e.inner_cell_m();
+    const innerW = Math.ceil(rawIw / innerStride);
+    const innerH = Math.ceil(rawIh / innerStride);
+    const innerCellM = rawICell * innerStride;
+
+    const hasOuter = e.has_outer();
+    const rawOw = e.outer_width();
+    const rawOh = e.outer_height();
+    const rawOCell = e.outer_cell_m();
+    const outerW = hasOuter ? Math.ceil(rawOw / outerStride) : 0;
+    const outerH = hasOuter ? Math.ceil(rawOh / outerStride) : 0;
+    const outerCellM = hasOuter ? rawOCell * outerStride : 0;
+
+    return {
+      innerW,
+      innerH,
+      innerOriginE: e.inner_origin_e_m(),
+      innerOriginN: e.inner_origin_n_m(),
+      innerCellM,
+      innerDem: e.viewfinder_inner_dem_f32(innerStride),
+      innerCanopy: e.viewfinder_inner_canopy_max_f32(innerStride),
+      innerWalk: e.viewfinder_inner_walk_u8(innerStride),
+      hasOuter,
+      outerW,
+      outerH,
+      outerOriginE: e.outer_origin_e_m(),
+      outerOriginN: e.outer_origin_n_m(),
+      outerCellM,
+      outerDem: hasOuter ? e.viewfinder_outer_dem_f32(outerStride) : null,
+    };
+  }
+
+  getTargetPatch(
+    centerE: number,
+    centerN: number,
+    halfExtentM = 640,
+    stepM = 10
+  ): TargetPatchData {
+    const e = this.reqEngine();
+    const size = Math.round((halfExtentM * 2) / stepM) + 1;
+    const dem = e.viewfinder_target_patch_f32(centerE, centerN, halfExtentM, stepM);
+    return {
+      size,
+      originE: centerE - halfExtentM,
+      originN: centerN - halfExtentM,
+      stepM,
+      dem,
+    };
+  }
+
   buildHorizonTrack(
     body: CelestialBody,
     dayStartUtcMs: number,
@@ -188,6 +248,21 @@ export class LunariaComputeEngine {
     );
   }
 
+  private async fallbackToWorker(): Promise<void> {
+    this.gpu?.dispose();
+    this.gpu = null;
+    this.backend = 'WASM CPU';
+    this.adapterName = 'WASM CPU Worker';
+    if (this.lastPackBuf) {
+      const copy = this.lastPackBuf.slice(0);
+      await this.callWorker(
+        'load',
+        { bytes: copy, hillshadeStride: this.lastHillshadeStride },
+        [copy]
+      );
+    }
+  }
+
   async solveInverse(
     params: InverseParams,
     track: TrackSample[],
@@ -195,36 +270,40 @@ export class LunariaComputeEngine {
   ): Promise<InverseResult> {
     const engine = this.reqEngine();
     if (this.gpu) {
-      const t0 = performance.now();
-      const skyClearances = engine.precompute_sky_clearances_f32(
-        JSON.stringify(params),
-        JSON.stringify(track)
-      );
-      const gpuOut = await this.gpu.runInverse(params, track, skyClearances);
-      const topCandidates = JSON.parse(
-        engine.rank_candidates_from_buffers_json(
+      try {
+        const t0 = performance.now();
+        const skyClearances = engine.precompute_sky_clearances_f32(
           JSON.stringify(params),
-          gpuOut.scores,
-          gpuOut.bestTRelS,
-          gpuOut.width,
-          gpuOut.height,
-          topK
-        )
-      ) as CandidateSpot[];
-      const dt = performance.now() - t0;
-      return {
-        width: gpuOut.width,
-        height: gpuOut.height,
-        origin_e_m: engine.inner_origin_e_m(),
-        origin_n_m: engine.inner_origin_n_m(),
-        cell_size_m: engine.inner_cell_m() * Math.max(1, params.stride),
-        rgba: gpuOut.rgba,
-        scores: gpuOut.scores,
-        best_t_rel_s: gpuOut.bestTRelS,
-        top_candidates: topCandidates,
-        backend: 'WebGPU',
-        computeMs: dt,
-      };
+          JSON.stringify(track)
+        );
+        const gpuOut = await this.gpu.runInverse(params, track, skyClearances);
+        const topCandidates = JSON.parse(
+          engine.rank_candidates_from_buffers_json(
+            JSON.stringify(params),
+            gpuOut.scores,
+            gpuOut.bestTRelS,
+            gpuOut.width,
+            gpuOut.height,
+            topK
+          )
+        ) as CandidateSpot[];
+        const dt = performance.now() - t0;
+        return {
+          width: gpuOut.width,
+          height: gpuOut.height,
+          origin_e_m: engine.inner_origin_e_m(),
+          origin_n_m: engine.inner_origin_n_m(),
+          cell_size_m: engine.inner_cell_m() * Math.max(1, params.stride),
+          rgba: gpuOut.rgba,
+          scores: gpuOut.scores,
+          best_t_rel_s: gpuOut.bestTRelS,
+          top_candidates: topCandidates,
+          backend: 'WebGPU',
+          computeMs: dt,
+        };
+      } catch {
+        await this.fallbackToWorker();
+      }
     }
 
     const res = await this.callWorker<{
@@ -265,15 +344,19 @@ export class LunariaComputeEngine {
     const groundZ = engine.sample_ground_z(obsE, obsN);
     const obsZ = (Number.isFinite(groundZ) ? groundZ : 0) + 1.7;
     if (this.gpu && includeCanopy) {
-      const gpuOut = await this.gpu.runHorizon360(obsE, obsN, obsZ, bins);
-      return {
-        obs_e_m: obsE,
-        obs_n_m: obsN,
-        obs_z_m: obsZ,
-        bins,
-        elevations_rad: gpuOut.elevations_rad,
-        distances_m: gpuOut.distances_m,
-      };
+      try {
+        const gpuOut = await this.gpu.runHorizon360(obsE, obsN, obsZ, bins);
+        return {
+          obs_e_m: obsE,
+          obs_n_m: obsN,
+          obs_z_m: obsZ,
+          bins,
+          elevations_rad: gpuOut.elevations_rad,
+          distances_m: gpuOut.distances_m,
+        };
+      } catch {
+        await this.fallbackToWorker();
+      }
     }
     return this.callWorker<HorizonProfile>('horizon', { obsE, obsN, bins, includeCanopy });
   }

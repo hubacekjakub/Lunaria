@@ -188,6 +188,126 @@ impl LocalityEngine {
         self.pack.inner.walk_mask_at(east_m, north_m)
     }
 
+    // --- 3D Viewfinder mesh export helpers (downsampled inner/outer + local target patch) ---
+
+    pub fn viewfinder_inner_dem_f32(&self, stride: u32) -> Vec<f32> {
+        let ih = &self.pack.inner.header;
+        let step = stride.max(1) as usize;
+        let iw = ih.width as usize;
+        let ih_len = ih.height as usize;
+        let out_w = iw.div_ceil(step);
+        let out_h = ih_len.div_ceil(step);
+        let mut out = Vec::with_capacity(out_w * out_h);
+        for oy in 0..out_h {
+            let r = (oy * step).min(ih_len - 1);
+            for ox in 0..out_w {
+                let c = (ox * step).min(iw - 1);
+                out.push(self.pack.inner.dem_m[r * iw + c]);
+            }
+        }
+        out
+    }
+
+    pub fn viewfinder_inner_canopy_max_f32(&self, stride: u32) -> Vec<f32> {
+        let ih = &self.pack.inner.header;
+        let step = stride.max(1) as usize;
+        let iw = ih.width as usize;
+        let ih_len = ih.height as usize;
+        let out_w = iw.div_ceil(step);
+        let out_h = ih_len.div_ceil(step);
+        let mut out = Vec::with_capacity(out_w * out_h);
+        for oy in 0..out_h {
+            let r0 = oy * step;
+            let r1 = (r0 + step).min(ih_len);
+            for ox in 0..out_w {
+                let c0 = ox * step;
+                let c1 = (c0 + step).min(iw);
+                let mut best = 0.0f32;
+                for r in r0..r1 {
+                    let row_off = r * iw;
+                    for c in c0..c1 {
+                        let v = self.pack.inner.canopy_m[row_off + c];
+                        if v.is_finite() && v > best {
+                            best = v;
+                        }
+                    }
+                }
+                out.push(best);
+            }
+        }
+        out
+    }
+
+    pub fn viewfinder_inner_walk_u8(&self, stride: u32) -> Vec<u8> {
+        let ih = &self.pack.inner.header;
+        let step = stride.max(1) as usize;
+        let iw = ih.width as usize;
+        let ih_len = ih.height as usize;
+        let out_w = iw.div_ceil(step);
+        let out_h = ih_len.div_ceil(step);
+        let mut out = Vec::with_capacity(out_w * out_h);
+        for oy in 0..out_h {
+            let r0 = oy * step;
+            let r1 = (r0 + step).min(ih_len);
+            for ox in 0..out_w {
+                let c0 = ox * step;
+                let c1 = (c0 + step).min(iw);
+                let mut bits = 0u8;
+                for r in r0..r1 {
+                    let row_off = r * iw;
+                    for c in c0..c1 {
+                        bits |= self.pack.inner.walk_mask[row_off + c];
+                    }
+                }
+                out.push(bits);
+            }
+        }
+        out
+    }
+
+    pub fn viewfinder_outer_dem_f32(&self, stride: u32) -> Vec<f32> {
+        let Some(outer) = &self.pack.outer else {
+            return Vec::new();
+        };
+        let oh = &outer.header;
+        let step = stride.max(1) as usize;
+        let ow = oh.width as usize;
+        let oh_len = oh.height as usize;
+        let out_w = ow.div_ceil(step);
+        let out_h = oh_len.div_ceil(step);
+        let mut out = Vec::with_capacity(out_w * out_h);
+        for oy in 0..out_h {
+            let r = (oy * step).min(oh_len - 1);
+            for ox in 0..out_w {
+                let c = (ox * step).min(ow - 1);
+                out.push(outer.dem_m[r * ow + c]);
+            }
+        }
+        out
+    }
+
+    pub fn viewfinder_target_patch_f32(
+        &self,
+        center_e: f32,
+        center_n: f32,
+        half_extent_m: f32,
+        step_m: f32,
+    ) -> Vec<f32> {
+        let step = step_m.max(2.0);
+        let n_steps = ((half_extent_m * 2.0) / step).round() as usize + 1;
+        let origin_e = center_e - half_extent_m;
+        let origin_n = center_n - half_extent_m;
+        let mut out = Vec::with_capacity(n_steps * n_steps);
+        for r in 0..n_steps {
+            let n = origin_n + r as f32 * step;
+            for c in 0..n_steps {
+                let e = origin_e + c as f32 * step;
+                out.push(self.pack.sample_ground_z(e, n).unwrap_or(f32::NAN));
+            }
+        }
+        out
+    }
+
     /// Build a single-day horizon altitude band `TrackSample[]` JSON buffer.
     #[allow(clippy::too_many_arguments)]
     pub fn build_horizon_track_json(

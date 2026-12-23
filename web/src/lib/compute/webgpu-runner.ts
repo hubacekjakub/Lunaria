@@ -5,6 +5,7 @@ import commonWgsl from '../../../../shaders/common.wgsl?raw';
 import horizonWgsl from '../../../../shaders/horizon_360.wgsl?raw';
 import inverseWgsl from '../../../../shaders/inverse_heatmap.wgsl?raw';
 import type { InverseParams, TrackSample } from './types';
+import { getSharedGpuDevice } from './gpu-device';
 
 export interface GpuInitBuffers {
   innerW: number;
@@ -76,26 +77,15 @@ export class WebGpuComputeRunner {
   }
 
   static async tryCreate(buffers: GpuInitBuffers): Promise<WebGpuComputeRunner | null> {
-    const nav = navigator as any;
-    if (!nav?.gpu) return null;
     try {
-      const adapter = await nav.gpu.requestAdapter({ powerPreference: 'high-performance' });
-      if (!adapter) return null;
       const needed = Math.max(
         buffers.innerPyr.byteLength,
         buffers.outerPyr.byteLength,
         16 * 1024 * 1024
       );
-      const maxSupported = adapter.limits?.maxStorageBufferBindingSize ?? 128 * 1024 * 1024;
-      if (needed > maxSupported) return null;
-
-      const device = await adapter.requestDevice({
-        requiredLimits: {
-          maxStorageBufferBindingSize: Math.min(maxSupported, Math.max(needed, 128 * 1024 * 1024)),
-        },
-      });
-      const adapterName =
-        adapter.info?.description || adapter.info?.device || adapter.info?.vendor || 'WebGPU Adapter';
+      const shared = await getSharedGpuDevice(needed);
+      if (!shared || needed > shared.maxStorageBinding) return null;
+      const { device, adapterName } = shared;
 
       const invMod = device.createShaderModule({ code: `${commonWgsl}\n${inverseWgsl}` });
       const horMod = device.createShaderModule({ code: `${commonWgsl}\n${horizonWgsl}` });

@@ -139,6 +139,32 @@ export interface LoadedLocalityInfo {
   hillshade: HillshadeResult;
 }
 
+export interface ViewfinderTerrainData {
+  innerW: number;
+  innerH: number;
+  innerOriginE: number;
+  innerOriginN: number;
+  innerCellM: number;
+  innerDem: Float32Array;
+  innerCanopy: Float32Array;
+  innerWalk: Uint8Array;
+  hasOuter: boolean;
+  outerW: number;
+  outerH: number;
+  outerOriginE: number;
+  outerOriginN: number;
+  outerCellM: number;
+  outerDem: Float32Array | null;
+}
+
+export interface TargetPatchData {
+  size: number;
+  originE: number;
+  originN: number;
+  stepM: number;
+  dem: Float32Array;
+}
+
 export const WALK_MASK = {
   WATER: 0x01,
   BUILDING: 0x02,

@@ -9,13 +9,16 @@
     HorizonProfile,
     InverseParams,
     LandmarkConfig,
+    TargetPatchData,
     TopocentricState,
     TrackSample,
+    ViewfinderTerrainData,
   } from './lib/compute/types';
   import { CUZK_ATTRIBUTION, type BasemapKind } from './lib/map/cuzk-styles';
   import MapView from './lib/map/MapView.svelte';
   import ControlRail from './lib/ui/ControlRail.svelte';
   import TimeScrubber from './lib/ui/TimeScrubber.svelte';
+  import CameraPip from './lib/viewfinder/CameraPip.svelte';
 
   const engine = new LunariaComputeEngine();
 
@@ -31,6 +34,8 @@
   let activeLandmarkId = $state('');
   let bounds = $state<BoundsWgs84 | null>(null);
   let hillshade = $state<{ width: number; height: number; rgba: Uint8ClampedArray } | null>(null);
+  let viewfinderTerrain = $state<ViewfinderTerrainData | null>(null);
+  let targetPatch = $state<TargetPatchData | null>(null);
   let contourRgba = $state<Uint8ClampedArray | null>(null);
   let contourWidth = $state(0);
   let contourHeight = $state(0);
@@ -61,13 +66,21 @@
     landmarks.find((l) => l.id === activeLandmarkId) ?? landmarks[0] ?? null
   );
 
+  const targetEnu = $derived.by(() => {
+    if (!activeLandmark || status !== 'ready') return null;
+    const tEnu = engine.wgs84ToEnu(activeLandmark.lat_deg, activeLandmark.lon_deg);
+    const tGz = engine.sampleGroundZ(tEnu.east_m, tEnu.north_m);
+    const gz = Number.isFinite(tGz) ? tGz : activeLandmark.base_elev_m;
+    const targetZ = gz + Math.max(8, activeLandmark.top_elev_m - activeLandmark.base_elev_m) * 0.6;
+    return { e: tEnu.east_m, n: tEnu.north_m, gz, targetZ };
+  });
+
   const dayStartUtcMs = $derived.by(() => {
     const [y, m, d] = dateStr.split('-').map(Number);
     if (!y || !m || !d) return Date.UTC(2026, 11, 23);
     return Date.UTC(y, m - 1, d, 0, 0, 0);
   });
 
-  const vFovDeg = $derived((2 * Math.atan(24 / (2 * focalMm)) * 180) / Math.PI);
   const hFovDeg = $derived((2 * Math.atan(36 / (2 * focalMm)) * 180) / Math.PI);
 
   const camTelemetry = $derived.by(() => {
@@ -113,6 +126,7 @@
       const targetZ =
         (Number.isFinite(tGz) ? tGz : activeLandmark.base_elev_m) +
         Math.max(8, activeLandmark.top_elev_m - activeLandmark.base_elev_m) * 0.6;
+      targetPatch = engine.getTargetPatch(tEnu.east_m, tEnu.north_m, 640, 10);
 
       const track = engine.buildHorizonTrack(
         body,
@@ -229,6 +243,8 @@
       activeLandmarkId = info.metadata.landmarks[0]?.id ?? '';
       bounds = info.bounds;
       hillshade = info.hillshade;
+      viewfinderTerrain = engine.getViewfinderTerrain(8, 8);
+      targetPatch = null;
       backend = info.backend;
       adapterName = info.adapterName;
       computing = true;
@@ -243,6 +259,11 @@
   const toLonLat = (e: number, n: number): [number, number] => {
     const g = engine.enuToWgs84(e, n);
     return [g.lon_deg, g.lat_deg];
+  };
+
+  const toEnu = (latDeg: number, lonDeg: number): { east_m: number; north_m: number } => {
+    const e = engine.wgs84ToEnu(latDeg, lonDeg);
+    return { east_m: e.east_m, north_m: e.north_m };
   };
 
   onMount(() => {
@@ -325,38 +346,24 @@
       }}
     />
 
-    <!-- Dedicated Unreal-style Camera PiP docked at bottom-right of map viewport (separate canvas host) -->
-    <aside
-      class={['camera-pip', pipExpanded && 'expanded']}
-      aria-label="3D Telephoto Camera Viewfinder"
-    >
-      <div class="pip-header">
-        <span class="mono pip-title">CAM_01 · {focalMm} mm · vFOV {vFovDeg.toFixed(2)}°</span>
-        <button type="button" class="pip-btn" onclick={() => (pipExpanded = !pipExpanded)}>
-          {pipExpanded ? 'Shrink' : 'Expand'}
-        </button>
-      </div>
-      <div class="pip-canvas-host" data-canvas="three-webgpu">
-        <div class="reticle-corners"></div>
-        <div class="pip-placeholder">
-          <div class="pip-phase">
-            {activeLandmark ? activeLandmark.name : 'Select Landmark'}
-          </div>
-          {#if camTelemetry}
-            <div class="mono pip-meta">
-              {camTelemetry.distKm.toFixed(2)} km · BRG {camTelemetry.azDeg.toFixed(1)}°
-            </div>
-            <div class="mono pip-sub">
-              Target {camTelemetry.targetAltDeg.toFixed(2)}° · {body === 'moon' ? 'Moon' : 'Sun'}
-              {camTelemetry.scaleRatio.toFixed(2)}×
-            </div>
-          {:else}
-            <div class="mono pip-meta">Click map or ranked spot</div>
-          {/if}
-          <div class="pip-note">3D WebGPURenderer attaches in Phase 3</div>
-        </div>
-      </div>
-    </aside>
+    <!-- Dedicated Unreal-style 3D Camera PiP (Three.js r188 WebGPURenderer, separate canvas) -->
+    <CameraPip
+      terrain={viewfinderTerrain}
+      {landmarks}
+      {activeLandmark}
+      {targetEnu}
+      {targetPatch}
+      {camEnu}
+      {camTelemetry}
+      {focalMm}
+      {body}
+      {bodyState}
+      {horizonProfile}
+      expanded={pipExpanded}
+      {toEnu}
+      onfocalchange={(mm) => (focalMm = mm)}
+      ontoggleexpand={() => (pipExpanded = !pipExpanded)}
+    />
 
     {#if !menuOpen}
       <button type="button" class="menu-reopen" onclick={() => (menuOpen = true)}>Menu</button>
@@ -512,102 +519,6 @@
     background: rgba(5, 8, 17, 0.82);
     border: 1px solid var(--border-subtle);
     width: fit-content;
-  }
-
-  .camera-pip {
-    position: absolute;
-    right: 14px;
-    bottom: 14px;
-    width: 306px;
-    height: 208px;
-    border-radius: 10px;
-    overflow: hidden;
-    background: rgba(6, 10, 20, 0.94);
-    border: 1px solid var(--border-lunar);
-    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.65), 0 0 24px rgba(56, 189, 248, 0.14);
-    display: flex;
-    flex-direction: column;
-    transition: width 180ms ease, height 180ms ease;
-    z-index: 10;
-  }
-
-  .camera-pip.expanded {
-    width: 440px;
-    height: 300px;
-  }
-
-  .pip-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 5px 10px;
-    background: rgba(11, 18, 34, 0.95);
-    border-bottom: 1px solid var(--border-subtle);
-    font-size: 11px;
-  }
-
-  .pip-title {
-    color: var(--text-lunar);
-  }
-
-  .pip-btn {
-    border: 1px solid var(--border-subtle);
-    background: transparent;
-    padding: 2px 7px;
-    border-radius: 4px;
-    font-size: 11px;
-    color: var(--text-secondary);
-    cursor: pointer;
-  }
-
-  .pip-btn:hover {
-    color: var(--text-primary);
-    border-color: var(--border-lunar);
-  }
-
-  .pip-canvas-host {
-    position: relative;
-    flex: 1;
-    background: linear-gradient(180deg, #070b18 0%, #15233f 72%, #090e18 100%);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-  }
-
-  .reticle-corners {
-    position: absolute;
-    inset: 10px;
-    border: 1px solid rgba(186, 230, 253, 0.28);
-    pointer-events: none;
-  }
-
-  .pip-placeholder {
-    text-align: center;
-    padding: 8px;
-  }
-
-  .pip-phase {
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--text-primary);
-  }
-
-  .pip-meta {
-    margin-top: 4px;
-    font-size: 11px;
-    color: var(--accent-moonlight);
-  }
-
-  .pip-sub {
-    margin-top: 2px;
-    font-size: 11px;
-    color: var(--text-lunar);
-  }
-
-  .pip-note {
-    margin-top: 6px;
-    font-size: 10px;
-    color: var(--text-secondary);
   }
 
   .menu-reopen {

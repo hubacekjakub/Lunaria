@@ -57,7 +57,7 @@
   let map: MapLibreMap | null = null;
   let mapReady = $state(false);
   let lastBasemap: BasemapKind | null = null;
-  let fittedOnce = false;
+  let lastBoundsKey = '';
 
   const hillshadeCanvas = document.createElement('canvas');
   const contourCanvas = document.createElement('canvas');
@@ -355,8 +355,13 @@
   $effect(() => {
     if (!map || !mapReady || !bounds) return;
     ensureOverlays();
-    if (!fittedOnce) {
-      fittedOnce = true;
+    const key = bounds.center.map((v) => v.toFixed(5)).join(',');
+    if (lastBoundsKey !== key) {
+      lastBoundsKey = key;
+      const hsSrc = map.getSource('lunaria-hillshade') as ImageSource | undefined;
+      hsSrc?.setCoordinates?.(bounds.quad);
+      const ctSrc = map.getSource('lunaria-contours') as ImageSource | undefined;
+      ctSrc?.setCoordinates?.(bounds.quad);
       const sw = bounds.quad[3];
       const ne = bounds.quad[1];
       map.fitBounds([sw, ne], { padding: { top: 40, bottom: 90, left: 40, right: 320 }, duration: 0 });

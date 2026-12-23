@@ -117,9 +117,9 @@
       onchange={(e) => onlocalitychange((e.currentTarget as HTMLSelectElement).value)}
     >
       <option value="palava">Pálava (Děvičky &amp; Děvín)</option>
-      <option value="prague" disabled>Prague — Vyšehrad (Phase 3)</option>
-      <option value="trosky" disabled>Trosky — Český ráj (Phase 3)</option>
-      <option value="landstejn" disabled>Landštejn (Phase 3)</option>
+      <option value="prague">Prague (Vyšehrad &amp; Hradčany)</option>
+      <option value="trosky">Trosky (Český ráj)</option>
+      <option value="landstejn">Hrad Landštejn</option>
     </select>
   </div>
 
