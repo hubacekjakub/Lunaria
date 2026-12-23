@@ -6,9 +6,10 @@
     body: CelestialBody;
     bodyState: TopocentricState | null;
     targetAzDeg: number | null;
+    loading?: boolean;
   }
 
-  let { profile, body, bodyState, targetAzDeg }: Props = $props();
+  let { profile, body, bodyState, targetAzDeg, loading = false }: Props = $props();
 
   const W = 260;
   const H = 82;
@@ -52,7 +53,7 @@
 <div class="horizon-panel">
   <div class="label-row">
     <span class="label">360° Horizon Profile</span>
-    <span class="mono muted">{profile ? `${profile.bins} rays` : 'Loading…'}</span>
+    <span class="mono muted">{profile ? `${profile.bins} rays` : loading ? 'Computing…' : 'Click map'}</span>
   </div>
   <svg viewBox={`0 0 ${W} ${H}`} class="horizon-svg" aria-label="360 degree horizon profile">
     <!-- 0° and 5° reference lines -->

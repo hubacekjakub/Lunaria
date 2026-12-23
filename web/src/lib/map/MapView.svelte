@@ -12,6 +12,7 @@
     LandmarkConfig,
   } from '../compute/types';
   import { buildCuzkStyle, type BasemapKind } from './cuzk-styles';
+  import MapFallback2D from './MapFallback2D.svelte';
 
   interface Props {
     basemap: BasemapKind;
@@ -54,8 +55,11 @@
   }: Props = $props();
 
   let containerEl: HTMLDivElement | undefined = $state();
+  let mapMountEl: HTMLDivElement | undefined = $state();
   let map: MapLibreMap | null = null;
   let mapReady = $state(false);
+  let useFallback2D = $state(false);
+  let contextLostTimer: ReturnType<typeof setTimeout> | null = null;
   let lastBasemap: BasemapKind | null = null;
   let lastBoundsKey = '';
 
@@ -287,20 +291,72 @@
     src.setData({ type: 'FeatureCollection', features });
   }
 
-  onMount(() => {
-    if (!containerEl) return;
-    lastBasemap = basemap;
-    const m = new MapLibreMap({
-      container: containerEl,
-      style: buildCuzkStyle(basemap),
+  function createMapLibreInstance(
+    container: HTMLDivElement,
+    kind: BasemapKind,
+    canvasContextAttributes: {
+      powerPreference?: 'default' | 'high-performance' | 'low-power';
+      antialias: boolean;
+      failIfMajorPerformanceCaveat: boolean;
+    }
+  ): MapLibreMap {
+    return new MapLibreMap({
+      container,
+      style: buildCuzkStyle(kind),
       center: [16.6619, 48.8758],
       zoom: 12.1,
       attributionControl: false,
+      canvasContextAttributes,
     });
+  }
+
+  onMount(() => {
+    if (!mapMountEl) return;
+    lastBasemap = basemap;
+    let m: MapLibreMap | null = null;
+    try {
+      m = createMapLibreInstance(mapMountEl, basemap, {
+        powerPreference: 'default',
+        antialias: false,
+        failIfMajorPerformanceCaveat: false,
+      });
+    } catch {
+      mapMountEl.innerHTML = '';
+      try {
+        m = createMapLibreInstance(mapMountEl, basemap, {
+          antialias: false,
+          failIfMajorPerformanceCaveat: false,
+        });
+      } catch {
+        mapMountEl.innerHTML = '';
+        useFallback2D = true;
+        return;
+      }
+    }
     map = m;
 
     m.on('error', () => {
       // Suppress transient/offline external WMTS tile failures so E2E stays clean.
+    });
+
+    m.on('webglcontextlost', () => {
+      if (contextLostTimer) clearTimeout(contextLostTimer);
+      contextLostTimer = setTimeout(() => {
+        contextLostTimer = null;
+        if (!map) return;
+        map.remove();
+        map = null;
+        mapReady = false;
+        if (mapMountEl) mapMountEl.innerHTML = '';
+        useFallback2D = true;
+      }, 1500);
+    });
+
+    m.on('webglcontextrestored', () => {
+      if (contextLostTimer) {
+        clearTimeout(contextLostTimer);
+        contextLostTimer = null;
+      }
     });
 
     m.on('style.load', () => {
@@ -399,15 +455,49 @@
   });
 
   onDestroy(() => {
+    if (contextLostTimer) {
+      clearTimeout(contextLostTimer);
+      contextLostTimer = null;
+    }
     map?.remove();
     map = null;
   });
 </script>
 
-<div class="map-container" bind:this={containerEl} data-canvas="maplibre-webgl2"></div>
+<div
+  class="map-container"
+  bind:this={containerEl}
+  data-canvas="maplibre-webgl2"
+  data-map-mode={useFallback2D ? 'fallback-2d' : 'webgl2'}
+>
+  {#if useFallback2D}
+    <MapFallback2D
+      {basemap}
+      {bounds}
+      {hillshade}
+      {contourRgba}
+      {contourWidth}
+      {contourHeight}
+      {landmarks}
+      {activeLandmarkId}
+      {candidates}
+      {selectedSpotIdx}
+      {camLonLat}
+      {bodyAzDeg}
+      {hFovDeg}
+      {toLonLat}
+      {oncamclick}
+      {onselectspot}
+      {onselectlandmark}
+    />
+  {:else}
+    <div class="maplibre-mount" bind:this={mapMountEl}></div>
+  {/if}
+</div>
 
 <style>
-  .map-container {
+  .map-container,
+  .maplibre-mount {
     width: 100%;
     height: 100%;
     position: relative;

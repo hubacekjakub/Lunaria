@@ -167,4 +167,46 @@ test.describe('Lunaria Moonlight Tactical Console (Phase 2)', () => {
     await expect(page.locator('.pip-telemetry .lm')).toContainText('Hrad Trosky');
     await expect(page.getByTestId('ranked-spots').locator('button').first()).toBeVisible();
   });
+
+  test('falls back cleanly to 2D canvas map when WebGL2 context creation fails', async ({
+    page,
+  }) => {
+    await mockExternalTiles(page);
+    await page.addInitScript(() => {
+      const orig = HTMLCanvasElement.prototype.getContext;
+      HTMLCanvasElement.prototype.getContext = function (
+        this: HTMLCanvasElement,
+        type: string,
+        ...args: unknown[]
+      ) {
+        if (type === 'webgl2' || type === 'webgl') {
+          return null;
+        }
+        return (orig as (...a: unknown[]) => RenderingContext | null).call(this, type, ...args);
+      } as typeof HTMLCanvasElement.prototype.getContext;
+    });
+
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.goto('/');
+    await waitReady(page);
+
+    const mapHost = page.locator('[data-canvas="maplibre-webgl2"]');
+    await expect(mapHost).toHaveAttribute('data-map-mode', 'fallback-2d');
+
+    const fallbackCanvas = page.locator('canvas[data-canvas="fallback-2d"]');
+    await expect(fallbackCanvas).toBeVisible();
+    const box = await fallbackCanvas.boundingBox();
+    expect(box && box.width > 200 && box.height > 200).toBeTruthy();
+
+    await expect(page.getByText('2D Map Fallback')).toBeVisible();
+
+    if (box) {
+      await page.mouse.click(box.x + box.width * 0.45, box.y + box.height * 0.45);
+      await waitReady(page);
+    }
+
+    expect(pageErrors, 'unexpected uncaught page errors in fallback mode').toEqual([]);
+  });
 });

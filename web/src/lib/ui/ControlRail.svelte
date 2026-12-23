@@ -229,7 +229,7 @@
   </div>
 
   <!-- Embedded 360° Horizon Profile inside the right menu -->
-  <HorizonChart profile={horizonProfile} {body} {bodyState} {targetAzDeg} />
+  <HorizonChart profile={horizonProfile} {body} {bodyState} {targetAzDeg} loading={computing} />
 
   <div class="rail-section spots-panel">
     <div class="label-row">
