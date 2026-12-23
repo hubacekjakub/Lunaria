@@ -94,7 +94,7 @@
         id: 'lunaria-hillshade-layer',
         type: 'raster',
         source: 'lunaria-hillshade',
-        paint: { 'raster-opacity': 0.58, 'raster-fade-duration': 0 },
+        paint: { 'raster-opacity': 0.88, 'raster-fade-duration': 0 },
       });
     }
 

@@ -1,5 +1,6 @@
 /* Lunaria — Moonlight Tactical Console Design Tokens */
 :root {
+  color-scheme: dark;
   --bg-void: #050811;
   --bg-panel: rgba(9, 14, 26, 0.92);
   --bg-elevated: rgba(16, 24, 42, 0.88);

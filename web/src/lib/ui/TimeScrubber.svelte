@@ -9,6 +9,7 @@
     windowMaxS: number;
     snappedTRelS: number | null;
     bodyState: TopocentricState | null;
+    pipExpanded?: boolean;
     ontimechange: (nextTRelS: number) => void;
     onsnap: () => void;
   }
@@ -21,6 +22,7 @@
     windowMaxS,
     snappedTRelS,
     bodyState,
+    pipExpanded = false,
     ontimechange,
     onsnap,
   }: Props = $props();
@@ -51,7 +53,11 @@
   );
 </script>
 
-<div class="time-scrubber" data-testid="time-scrubber" aria-label="Time Scrubber">
+<div
+  class={['time-scrubber', pipExpanded && 'pip-expanded']}
+  data-testid="time-scrubber"
+  aria-label="Time Scrubber"
+>
   <div class="scrubber-top">
     <div class="time-readout">
       <span class="mono utc" data-testid="scrubber-utc">{formatUtc(currentMs)}</span>
@@ -114,6 +120,11 @@
     gap: 5px;
     z-index: 9;
     min-width: 240px;
+    transition: right 180ms ease;
+  }
+
+  .time-scrubber.pip-expanded {
+    right: 466px;
   }
 
   .scrubber-top {

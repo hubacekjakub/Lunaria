@@ -272,12 +272,16 @@ impl LocalityEngine {
         let lx = -0.600f32;
         let ly = 0.600f32;
         let lz = 0.529f32;
+        let flat_dot = lz;
+        let feather_x = (out_w as f32 * 0.05).max(1.0);
+        let feather_y = (out_h as f32 * 0.05).max(1.0);
 
         for oy in 0..out_h {
             let r = (oy * step).min(ih_len - 1);
             let r_s = r.saturating_sub(step);
             let r_n = (r + step).min(ih_len - 1);
             let img_y = (out_h - 1) - oy;
+            let ey = (oy.min(out_h - 1 - oy) as f32 / feather_y).clamp(0.0, 1.0);
             for ox in 0..out_w {
                 let c = (ox * step).min(iw - 1);
                 let zc = self.pack.inner.dem_m[r * iw + c];
@@ -285,12 +289,7 @@ impl LocalityEngine {
                     continue;
                 }
                 let mask = self.pack.inner.walk_mask[r * iw + c];
-                let oidx = (img_y * out_w + ox) * 4;
                 if (mask & walk_mask::WATER) != 0 {
-                    rgba[oidx] = 12;
-                    rgba[oidx + 1] = 36;
-                    rgba[oidx + 2] = 68;
-                    rgba[oidx + 3] = 90;
                     continue;
                 }
 
@@ -312,17 +311,34 @@ impl LocalityEngine {
                     0.0
                 };
 
-                let nx = -dzdx * 2.2;
-                let ny = -dzdy * 2.2;
+                let nx = -dzdx * 2.6;
+                let ny = -dzdy * 2.6;
                 let nz = 1.0f32;
                 let inv_len = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt();
                 let dot = ((nx * lx + ny * ly + nz * lz) * inv_len).clamp(0.0, 1.0);
+                let diff = dot - flat_dot;
+                if diff.abs() < 0.015 {
+                    continue;
+                }
 
-                // Cool midnight slate-blue shading with crisp ridge highlights.
-                rgba[oidx] = (14.0 + dot * 78.0) as u8;
-                rgba[oidx + 1] = (24.0 + dot * 102.0) as u8;
-                rgba[oidx + 2] = (46.0 + dot * 138.0) as u8;
-                rgba[oidx + 3] = (92.0 + dot * 60.0) as u8;
+                let ex = (ox.min(out_w - 1 - ox) as f32 / feather_x).clamp(0.0, 1.0);
+                let edge = ex.min(ey);
+                let oidx = (img_y * out_w + ox) * 4;
+                if diff > 0.0 {
+                    // Transparent slope-only NW moonlight highlight.
+                    let t = (diff / (1.0 - flat_dot)).clamp(0.0, 1.0).powf(0.85);
+                    rgba[oidx] = 186;
+                    rgba[oidx + 1] = 230;
+                    rgba[oidx + 2] = 253;
+                    rgba[oidx + 3] = (t * 165.0 * edge).clamp(0.0, 165.0) as u8;
+                } else {
+                    // Transparent slope-only SE midnight shadow.
+                    let t = (-diff / flat_dot).clamp(0.0, 1.0).powf(0.85);
+                    rgba[oidx] = 4;
+                    rgba[oidx + 1] = 8;
+                    rgba[oidx + 2] = 22;
+                    rgba[oidx + 3] = (t * 195.0 * edge).clamp(0.0, 195.0) as u8;
+                }
             }
         }
         rgba
@@ -533,24 +549,24 @@ fn render_moonlight_contours(scores: &[f32], w: usize, h: usize) -> Vec<u8> {
             let su = if y + 1 < h { scores[(y + 1) * w + x] } else { 0.0 };
 
             let (mut r, mut g, mut b, mut a) = if s >= 0.86 {
-                (254u8, 243u8, 199u8, 122u8) // pale moonlight gold
+                (254u8, 243u8, 199u8, 200u8) // pale moonlight gold
             } else if s >= 0.68 {
-                (186u8, 230u8, 253u8, 92u8) // lunar silver-blue
+                (186u8, 230u8, 253u8, 160u8) // lunar silver-blue
             } else if s >= 0.48 {
-                (56u8, 189u8, 248u8, 64u8) // indigo cyan
+                (56u8, 189u8, 248u8, 118u8) // indigo cyan
             } else {
-                (30u8, 64u8, 175u8, 36u8) // deep twilight halo
+                (30u8, 64u8, 175u8, 64u8) // deep twilight halo
             };
 
             let e50 = (s >= 0.50) != (sr >= 0.50) || (s >= 0.50) != (su >= 0.50);
             let e70 = (s >= 0.70) != (sr >= 0.70) || (s >= 0.70) != (su >= 0.70);
             let e90 = (s >= 0.90) != (sr >= 0.90) || (s >= 0.90) != (su >= 0.90);
             if e90 {
-                (r, g, b, a) = (254, 249, 195, 250);
+                (r, g, b, a) = (254, 240, 138, 255);
             } else if e70 {
-                (r, g, b, a) = (224, 242, 254, 242);
+                (r, g, b, a) = (224, 242, 254, 250);
             } else if e50 {
-                (r, g, b, a) = (56, 189, 248, 230);
+                (r, g, b, a) = (56, 189, 248, 242);
             }
 
             let o = (img_y * w + x) * 4;

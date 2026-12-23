@@ -34,7 +34,7 @@ export function buildCuzkStyle(kind: BasemapKind): StyleSpecification {
         id: 'lunaria-bg',
         type: 'background',
         paint: {
-          'background-color': '#050811',
+          'background-color': '#071020',
         },
       },
       {
@@ -44,16 +44,18 @@ export function buildCuzkStyle(kind: BasemapKind): StyleSpecification {
         paint:
           kind === 'ortho'
             ? {
-                'raster-brightness-max': 0.56,
-                'raster-contrast': 0.25,
+                'raster-brightness-min': 0.0,
+                'raster-brightness-max': 0.62,
+                'raster-contrast': 0.16,
                 'raster-saturation': -0.35,
-                'raster-hue-rotate': 195,
+                'raster-opacity': 0.86,
               }
             : {
-                'raster-brightness-max': 0.48,
-                'raster-contrast': 0.35,
-                'raster-saturation': -0.65,
-                'raster-hue-rotate': 190,
+                'raster-brightness-min': 0.0,
+                'raster-brightness-max': 0.34,
+                'raster-contrast': 0.12,
+                'raster-saturation': -0.58,
+                'raster-opacity': 0.72,
               },
       },
     ],

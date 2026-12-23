@@ -127,8 +127,17 @@ test.describe('Lunaria Moonlight Tactical Console (Phase 2)', () => {
 
     // Expand / shrink PiP & hide / reopen right menu.
     const cameraPip = page.locator('aside[aria-label="3D Telephoto Camera Viewfinder"]');
+    const timeScrubber = page.getByTestId('time-scrubber');
     await cameraPip.getByRole('button', { name: 'Expand' }).click();
     await expect(cameraPip).toHaveClass(/expanded/);
+    await expect(timeScrubber).toHaveClass(/pip-expanded/);
+    await page.waitForTimeout(240);
+    const expPipBox = await cameraPip.boundingBox();
+    const expScrubberBox = await timeScrubber.boundingBox();
+    expect(expPipBox && expScrubberBox).toBeTruthy();
+    if (expPipBox && expScrubberBox) {
+      expect(expScrubberBox.x + expScrubberBox.width).toBeLessThanOrEqual(expPipBox.x + 2);
+    }
     await cameraPip.getByRole('button', { name: 'Shrink' }).click();
     await expect(cameraPip).not.toHaveClass(/expanded/);
 

@@ -312,6 +312,7 @@
       {windowMaxS}
       {snappedTRelS}
       {bodyState}
+      {pipExpanded}
       ontimechange={(t) => {
         timeRelS = t;
         updateBodyState();
