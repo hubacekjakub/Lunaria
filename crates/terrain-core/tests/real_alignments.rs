@@ -29,6 +29,7 @@ fn load_pack(slug: &str) -> Option<LocalityPack> {
     Some(LocalityPack::from_bytes(&bytes).expect("decode .lpk"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_case(
     pack: &LocalityPack,
     landmark_id: &str,
