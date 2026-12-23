@@ -4,7 +4,6 @@
   import type {
     BoundsWgs84,
     CandidateSpot,
-    CelestialBody,
     ComputeBackend,
     DayEphemerisSummary,
     HorizonProfile,
@@ -39,13 +38,26 @@
   const urlParams = new URLSearchParams(typeof window !== 'undefined' ? window.location.search : '');
   const initSlugParam = urlParams.get('locality');
   const initDateParam = urlParams.get('date');
-  const initBodyParam = urlParams.get('body');
+
+  const LOCALITY_NAMES: Record<string, string> = {
+    palava: 'Pálava',
+    prague: 'Prague',
+    trosky: 'Trosky',
+    landstejn: 'Hrad Landštejn',
+    jested: 'Ještěd',
+    karlstejn: 'Karlštejn',
+    bezdez: 'Bezděz',
+    brno: 'Brno',
+  };
 
   const engine = new LunariaComputeEngine();
 
   let status = $state<'loading' | 'ready' | 'error'>('loading');
   let errorMsg = $state<string | null>(null);
+  let loadingLocality = $state<string | null>('Loading Pálava…');
   let computing = $state(false);
+  let horizonLoading = $state(false);
+  let snapping = $state(false);
   let backend = $state<ComputeBackend>('WASM CPU');
   let adapterName = $state('Initializing…');
   let computeMs = $state(0);
@@ -70,7 +82,6 @@
   let trailsGeoJson = $state<TrailsGeoJson | null>(null);
   let showTrails = $state(false);
 
-  let body = $state<CelestialBody>(initBodyParam === 'sun' ? 'sun' : 'moon');
   let dateStr = $state(
     initDateParam && parseDateStr(initDateParam) ? initDateParam : todayCzechDateStr()
   );
@@ -104,7 +115,19 @@
   let localitySeq = 0;
   let inverseSeq = 0;
   let horizonSeq = 0;
+  let clickSeq = 0;
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const pendingLabel = $derived(
+    loadingLocality ??
+      (computing
+        ? 'Computing alignments…'
+        : snapping
+          ? 'Snapping to trail…'
+          : horizonLoading
+            ? 'Computing horizon…'
+            : null)
+  );
 
   const activeLandmark = $derived(
     landmarks.find((l) => l.id === activeLandmarkId) ?? landmarks[0] ?? null
@@ -174,7 +197,7 @@
   });
 
   const calendarCacheKey = $derived(
-    `${selectedSlug}|${customTargetLonLat ? `${customTargetLonLat[0].toFixed(4)},${customTargetLonLat[1].toFixed(4)}:${customTargetHeightM}` : activeLandmarkId}|${body}|${altMaxDeg}|${trailsOnly}`
+    `${selectedSlug}|${customTargetLonLat ? `${customTargetLonLat[0].toFixed(4)},${customTargetLonLat[1].toFixed(4)}:${customTargetHeightM}` : activeLandmarkId}|${altMaxDeg}|${trailsOnly}`
   );
 
   const camTelemetry = $derived.by(() => {
@@ -197,7 +220,7 @@
     const next = new URLSearchParams(window.location.search);
     next.set('locality', selectedSlug);
     next.set('date', dateStr);
-    next.set('body', body);
+    next.delete('body');
     const qs = next.toString();
     window.history.replaceState(null, '', `${window.location.pathname}?${qs}`);
   }
@@ -217,15 +240,20 @@
     const lat = camLonLat ? camLonLat[1] : activeTargetGeo.lat_deg;
     const lon = camLonLat ? camLonLat[0] : activeTargetGeo.lon_deg;
     const elev = camEnu ? camEnu.gz + 1.7 : activeTargetGeo.fallbackElev;
-    bodyState = engine.bodyStateAt(body, dayStartUtcMs + Math.round(timeRelS) * 1000, lat, lon, elev);
+    bodyState = engine.bodyStateAt(dayStartUtcMs + Math.round(timeRelS) * 1000, lat, lon, elev);
   }
 
   async function refreshHorizon(e: number, n: number): Promise<void> {
     if (status !== 'ready') return;
     const seq = ++horizonSeq;
-    const prof = await engine.horizon360(e, n, 360, true);
-    if (seq !== horizonSeq) return;
-    horizonProfile = prof;
+    horizonLoading = true;
+    try {
+      const prof = await engine.horizon360(e, n, 360, true);
+      if (seq !== horizonSeq) return;
+      horizonProfile = prof;
+    } finally {
+      if (seq === horizonSeq) horizonLoading = false;
+    }
   }
 
   function scheduleInverseRecompute(delayMs = 90): void {
@@ -241,32 +269,31 @@
     const seq = ++inverseSeq;
     computing = true;
     try {
-      targetPatch = engine.getTargetPatch(targetEnu.e, targetEnu.n, 640, 10);
-
-      // Update pre-calculated 24h "close to horizon" windows + Moon phase summary.
-      dayEphemeris = engine.getDayEphemeris(
-        body,
-        dayStartUtcMs,
-        dayDurationS,
-        activeTargetGeo.lat_deg,
-        activeTargetGeo.lon_deg,
-        targetEnu.gz,
-        altMinDeg,
-        altMaxDeg,
-        120
-      );
-
-      const track = engine.buildHorizonTrack(
-        body,
-        dayStartUtcMs,
-        activeTargetGeo.lat_deg,
-        activeTargetGeo.lon_deg,
-        targetEnu.gz,
-        altMinDeg,
-        altMaxDeg,
-        60
-      );
+      const [patch, ephem, track] = await Promise.all([
+        engine.getTargetPatch(targetEnu.e, targetEnu.n, 640, 10),
+        engine.getDayEphemeris(
+          dayStartUtcMs,
+          dayDurationS,
+          activeTargetGeo.lat_deg,
+          activeTargetGeo.lon_deg,
+          targetEnu.gz,
+          altMinDeg,
+          altMaxDeg,
+          120
+        ),
+        engine.buildHorizonTrack(
+          dayStartUtcMs,
+          activeTargetGeo.lat_deg,
+          activeTargetGeo.lon_deg,
+          targetEnu.gz,
+          altMinDeg,
+          altMaxDeg,
+          60
+        ),
+      ]);
       if (seq !== inverseSeq) return;
+      targetPatch = patch;
+      dayEphemeris = ephem;
       activeTrack = track;
 
       const res = await engine.solveInverse(activeInverseParams, track, 5);
@@ -319,8 +346,9 @@
     void refreshHorizon(spot.e_m, spot.n_m);
   }
 
-  function handleMapClick(lon: number, lat: number, altKey: boolean): void {
+  async function handleMapClick(lon: number, lat: number, altKey: boolean): Promise<void> {
     if (status !== 'ready' || !activeTargetGeo || !targetEnu) return;
+    const seq = ++clickSeq;
     const clickedEnu = engine.wgs84ToEnu(lat, lon);
     const gzClicked = engine.sampleGroundZ(clickedEnu.east_m, clickedEnu.north_m);
     if (!Number.isFinite(gzClicked)) return;
@@ -381,7 +409,14 @@
         return;
       }
 
-      const trailSnap = engine.snapCameraTrail(clickedEnu.east_m, clickedEnu.north_m, 120);
+      snapping = true;
+      let trailSnap;
+      try {
+        trailSnap = await engine.snapCameraTrail(clickedEnu.east_m, clickedEnu.north_m, 120);
+      } finally {
+        if (seq === clickSeq) snapping = false;
+      }
+      if (seq !== clickSeq) return;
       if (trailSnap.snapped) {
         const ll = engine.enuToWgs84(trailSnap.e_m, trailSnap.n_m);
         finalE = trailSnap.e_m;
@@ -439,6 +474,7 @@
   async function loadLocality(slug: string): Promise<void> {
     const seq = ++localitySeq;
     status = 'loading';
+    loadingLocality = `Loading ${LOCALITY_NAMES[slug] ?? slug}…`;
     errorMsg = null;
     try {
       const info = await engine.loadPack(`${import.meta.env.BASE_URL}packs/${slug}.v1.lpk`, 0);
@@ -454,11 +490,11 @@
       dayEphemeris = null;
       bounds = info.bounds;
       hillshade = info.hillshade;
-      const cellM = info.bounds.cell_size_m;
-      viewfinderTerrain = engine.getViewfinderTerrain(cellM >= 9.5 ? 4 : 8, cellM >= 9.5 ? 4 : 8);
+      viewfinderTerrain = info.viewfinderTerrain;
       targetPatch = null;
       backend = info.backend;
       adapterName = info.adapterName;
+      loadingLocality = null;
       computing = true;
       status = 'ready';
       syncUrlState();
@@ -466,6 +502,7 @@
       await recomputeInverse();
     } catch (err) {
       if (seq !== localitySeq) return;
+      loadingLocality = null;
       errorMsg = err instanceof Error ? err.message : String(err);
       status = 'error';
     }
@@ -513,7 +550,7 @@
       {showTrails}
       {snapTether}
       {toLonLat}
-      oncamclick={handleMapClick}
+      oncamclick={(lon, lat, altKey) => void handleMapClick(lon, lat, altKey)}
       onselectspot={selectCandidate}
       onselectlandmark={(id) => {
         customTargetLonLat = null;
@@ -527,7 +564,6 @@
       open={calendarOpen}
       ready={status === 'ready'}
       {dateStr}
-      {body}
       cacheKey={calendarCacheKey}
       {dayEphemeris}
       targetName={activeTargetGeo?.name ?? ''}
@@ -537,10 +573,10 @@
       obsLonDeg={activeTargetGeo?.lon_deg ?? 16.6619}
       obsElevOrthoM={targetEnu?.gz ?? 420}
       inverseParams={activeInverseParams}
-      getMonthEphemeris={(b, s, d, la, lo, el, amin, amax) =>
-        engine.getMonthEphemeris(b, s, d, la, lo, el, amin, amax)}
-      scoreDaysAlignment={(b, p, dn, s, d, la, lo, el, amin, amax) =>
-        engine.scoreDaysAlignment(b, p, dn, s, d, la, lo, el, amin, amax)}
+      getMonthEphemeris={(s, d, la, lo, el, amin, amax) =>
+        engine.getMonthEphemeris(s, d, la, lo, el, amin, amax)}
+      scoreDaysAlignment={(p, dn, s, d, la, lo, el, amin, amax) =>
+        engine.scoreDaysAlignment(p, dn, s, d, la, lo, el, amin, amax)}
       findNextFullMoonUtcMs={(ms) => engine.findNextFullMoonUtcMs(ms)}
       ontoggle={(v) => (calendarOpen = v)}
       ondatechange={(d) => {
@@ -586,21 +622,22 @@
       </button>
     </div>
 
-    <!-- Top-left status badge when calendar is collapsed -->
-    {#if !calendarOpen}
-      <div class="stage-status">
-        <span class="brand">LUNARIA</span>
-        {#if activeTargetGeo}
-          <span class="sep">·</span>
-          <span>{activeTargetGeo.name}</span>
-        {/if}
-        {#if status === 'loading'}
-          <span class="badge">Loading…</span>
-        {:else if status === 'error'}
-          <span class="badge err">{errorMsg}</span>
-        {/if}
-      </div>
-    {/if}
+    <!-- Permanent top-left brand & target status bar (calendar button sits directly below) -->
+    <div class="stage-status" data-testid="stage-status">
+      <span class="brand">LUNARIA</span>
+      {#if activeTargetGeo}
+        <span class="sep">·</span>
+        <span>{activeTargetGeo.name}</span>
+      {/if}
+      {#if status === 'error'}
+        <span class="badge err">{errorMsg}</span>
+      {:else if pendingLabel}
+        <span class="badge pending" data-testid="pending-indicator">
+          <span class="status-spin" aria-hidden="true"></span>
+          {pendingLabel}
+        </span>
+      {/if}
+    </div>
 
     {#if snapBanner}
       <div class="snap-toast mono" data-testid="snap-toast">{snapBanner}</div>
@@ -626,7 +663,6 @@
       {camEnu}
       {camTelemetry}
       {focalMm}
-      {body}
       {bodyState}
       {horizonProfile}
       expanded={pipExpanded}
@@ -637,7 +673,6 @@
 
     <!-- Full-width bottom 24h time scrubber with pre-calculated horizon zones -->
     <TimeScrubber
-      {body}
       {dayStartUtcMs}
       {dayDurationS}
       {timeRelS}
@@ -672,7 +707,6 @@
       {activeLandmarkId}
       isCustomTarget={customTargetLonLat !== null}
       {customTargetHeightM}
-      {body}
       {altMinDeg}
       {altMaxDeg}
       {trailsOnly}
@@ -688,6 +722,7 @@
       {adapterName}
       {computeMs}
       {computing}
+      {horizonLoading}
       onclose={() => (menuOpen = false)}
       onlocalitychange={(s) => void loadLocality(s)}
       onlandmarkchange={(id) => {
@@ -698,11 +733,6 @@
       oncustomheightchange={(h) => {
         customTargetHeightM = h;
         scheduleInverseRecompute(120);
-      }}
-      onbodychange={(b) => {
-        body = b;
-        syncUrlState();
-        void recomputeInverse();
       }}
       onaltmaxchange={(v) => {
         altMaxDeg = v;
@@ -791,7 +821,7 @@
 
   .stage-status {
     position: absolute;
-    top: 52px;
+    top: 12px;
     left: 12px;
     display: flex;
     align-items: center;
@@ -802,8 +832,7 @@
     border: 1px solid var(--border-subtle);
     backdrop-filter: blur(10px);
     font-size: 11.5px;
-    z-index: 8;
-    transition: left 180ms ease;
+    z-index: 13;
   }
 
   .brand {
@@ -817,12 +846,31 @@
   }
 
   .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     padding: 2px 7px;
     border-radius: 999px;
     background: rgba(56, 189, 248, 0.14);
     border: 1px solid rgba(56, 189, 248, 0.35);
     color: var(--text-lunar);
     font-size: 11px;
+  }
+
+  .status-spin {
+    display: inline-block;
+    width: 9px;
+    height: 9px;
+    border-radius: 999px;
+    border: 1.5px solid rgba(186, 230, 253, 0.28);
+    border-top-color: var(--accent-cyan);
+    animation: stage-spin 0.7s linear infinite;
+  }
+
+  @keyframes stage-spin {
+    to {
+      transform: rotate(360deg);
+    }
   }
 
   .badge.err {

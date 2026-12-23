@@ -1,9 +1,8 @@
 <script lang="ts">
-  import type { CelestialBody, HorizonWindow, TopocentricState } from '../compute/types';
+  import type { HorizonWindow, TopocentricState } from '../compute/types';
   import { formatPragueClock, formatPragueTime } from '../time/czech-time';
 
   interface Props {
-    body: CelestialBody;
     dayStartUtcMs: number;
     dayDurationS: number;
     timeRelS: number;
@@ -19,7 +18,6 @@
   }
 
   let {
-    body,
     dayStartUtcMs,
     dayDurationS,
     timeRelS,
@@ -114,7 +112,7 @@
           type="button"
           class={['win-pill mono', wp.kind]}
           onclick={() => ontimechange(wp.peak)}
-          title={`Jump to ${body} ${wp.kind} horizon window`}
+          title={`Jump to Moon ${wp.kind} horizon window`}
         >
           {wp.label}
         </button>
@@ -123,8 +121,8 @@
 
     <div class="body-readout mono">
       {#if bodyAzDeg !== null && bodyAltDeg !== null}
-        <span class={['pill', body === 'moon' ? 'moon' : 'sun']}>
-          {body === 'moon' ? 'Moon' : 'Sun'} Az {bodyAzDeg.toFixed(1)}° · Alt {bodyAltDeg.toFixed(2)}°
+        <span class="pill moon">
+          Moon Az {bodyAzDeg.toFixed(1)}° · Alt {bodyAltDeg.toFixed(2)}°
         </span>
       {/if}
       <button
@@ -277,12 +275,6 @@
     background: rgba(186, 230, 253, 0.12);
     border-color: rgba(186, 230, 253, 0.35);
     color: var(--text-lunar);
-  }
-
-  .pill.sun {
-    background: rgba(254, 243, 199, 0.12);
-    border-color: rgba(254, 243, 199, 0.38);
-    color: var(--accent-moonlight);
   }
 
   .mode-btn,

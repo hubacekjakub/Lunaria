@@ -1,7 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import type {
-    CelestialBody,
     HorizonProfile,
     LandmarkConfig,
     TargetPatchData,
@@ -27,7 +26,6 @@
     camEnu: { e: number; n: number; gz: number } | null;
     camTelemetry: CamTelemetry | null;
     focalMm: number;
-    body: CelestialBody;
     bodyState: TopocentricState | null;
     horizonProfile: HorizonProfile | null;
     expanded: boolean;
@@ -45,7 +43,6 @@
     camEnu,
     camTelemetry,
     focalMm,
-    body,
     bodyState,
     horizonProfile,
     expanded,
@@ -126,7 +123,7 @@
       targetN: targetEnu.n,
       targetZ: targetEnu.targetZ,
       focalMm,
-      body,
+      body: 'moon',
       bodyState,
       horizonProfile,
       showHorizonLine,
@@ -178,7 +175,7 @@
         <div class="pip-telemetry mono">
           <span class="lm">{activeLandmark.name}</span>
           <span>{camTelemetry.distKm.toFixed(2)} km · BRG {camTelemetry.azDeg.toFixed(1)}°</span>
-          <span>Target {camTelemetry.targetAltDeg.toFixed(2)}° · {body === 'moon' ? 'Moon' : 'Sun'} {camTelemetry.scaleRatio.toFixed(2)}×</span>
+          <span>Target {camTelemetry.targetAltDeg.toFixed(2)}° · Moon {camTelemetry.scaleRatio.toFixed(2)}×</span>
         </div>
         <div class="focal-chips mono">
           {#each focalPresets as mm (mm)}

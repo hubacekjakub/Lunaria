@@ -197,6 +197,7 @@ export interface LoadedLocalityInfo {
   backend: ComputeBackend;
   adapterName: string;
   hillshade: HillshadeResult;
+  viewfinderTerrain: ViewfinderTerrainData;
 }
 
 export interface ViewfinderTerrainData {

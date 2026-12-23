@@ -45,6 +45,18 @@ test.describe('Lunaria Phase 5 — Real Dates, Calendar, Horizon Timeline & Dual
       day: '2-digit',
     }).format(new Date());
     expect(page.url()).toContain(`date=${expectedToday}`);
+    expect(page.url()).not.toContain('body=sun');
+
+    // Moon-only UX: no Sun toggle button in the control rail.
+    await expect(page.getByRole('button', { name: 'Sun', exact: true })).toHaveCount(0);
+
+    // Calendar button sits directly BELOW LUNARIA · <Target>.
+    const statusBox = await page.getByTestId('stage-status').boundingBox();
+    const calToggleBox = await page.getByTestId('calendar-toggle').boundingBox();
+    expect(statusBox && calToggleBox).toBeTruthy();
+    if (statusBox && calToggleBox) {
+      expect(calToggleBox.y).toBeGreaterThanOrEqual(statusBox.y + statusBox.height - 2);
+    }
 
     expect(consoleErrors, 'unexpected console errors').toEqual([]);
     expect(pageErrors, 'unexpected page errors').toEqual([]);
@@ -96,35 +108,84 @@ test.describe('Lunaria Phase 5 — Real Dates, Calendar, Horizon Timeline & Dual
     }
   });
 
-  test('left expandable Lunar Calendar shows Moon phases, alignment tiers, and quick jumps', async ({
+  test('left expandable Lunar Calendar opens & hides instantly below LUNARIA, shows Moon phases & alignment tiers', async ({
     page,
   }) => {
     await mockExternalTiles(page);
     await page.goto('/?date=2026-12-23');
     await waitReady(page);
 
-    await page.getByTestId('calendar-toggle').click();
+    const statusBar = page.getByTestId('stage-status');
+    const toggleBtn = page.getByTestId('calendar-toggle');
+    await expect(statusBar).toBeVisible();
+    await expect(toggleBtn).toBeVisible();
+
+    // Measure actual in-page click -> calendar DOM frame time (excludes Playwright IPC overhead).
+    const openMs = await page.evaluate(
+      () =>
+        new Promise<number>((resolve) => {
+          const btn = document.querySelector<HTMLButtonElement>('[data-testid="calendar-toggle"]');
+          if (!btn) throw new Error('calendar toggle missing');
+          const t0 = performance.now();
+          btn.click();
+          requestAnimationFrame(() => {
+            const visible = !!document.querySelector('[data-testid="calendar-drawer"]');
+            if (!visible) throw new Error('calendar drawer not mounted on first frame');
+            resolve(performance.now() - t0);
+          });
+        })
+    );
     const drawer = page.getByTestId('calendar-drawer');
     await expect(drawer).toBeVisible();
+    expect(openMs, `calendar open first-frame should be instant (was ${openMs.toFixed(1)} ms)`).toBeLessThan(120);
+
+    // LUNARIA status bar stays permanently visible above the expanded calendar drawer.
+    await expect(statusBar).toBeVisible();
+    const statusBox = await statusBar.boundingBox();
+    const drawerBox = await drawer.boundingBox();
+    expect(statusBox && drawerBox).toBeTruthy();
+    if (statusBox && drawerBox) {
+      expect(drawerBox.y).toBeGreaterThanOrEqual(statusBox.y + statusBox.height - 2);
+    }
 
     const cells = page.getByTestId('calendar-grid').locator('button.day-cell');
     await expect(cells).toHaveCount(31);
-    await expect(drawer.locator('.day-cell.full-moon')).toHaveCount(1);
+    await expect(drawer.locator('.day-cell.full-moon')).toHaveCount(1, { timeout: 10_000 });
 
-    // Wait briefly for progressive rAF terrain-alignment sweep to color dots.
-    await page.waitForTimeout(900);
-    const alignedCount = await drawer
-      .locator('.day-cell[data-alignment-tier="prime"], .day-cell[data-alignment-tier="strong"], .day-cell[data-alignment-tier="viable"]')
-      .count();
-    expect(alignedCount).toBeGreaterThan(0);
+    // Wait for async off-thread worker terrain-alignment sweep to color dots.
+    await expect(async () => {
+      const alignedCount = await drawer
+        .locator(
+          '.day-cell[data-alignment-tier="prime"], .day-cell[data-alignment-tier="strong"], .day-cell[data-alignment-tier="viable"]'
+        )
+        .count();
+      expect(alignedCount).toBeGreaterThan(0);
+    }).toPass({ timeout: 15_000 });
 
     // Clicking Full Moon jumps to 2026-12-24.
     await drawer.getByRole('button', { name: 'Full Moon' }).click();
     await waitReady(page);
     expect(page.url()).toContain('date=2026-12-24');
 
-    await drawer.getByRole('button', { name: 'Hide' }).click();
+    const closeMs = await page.evaluate(
+      () =>
+        new Promise<number>((resolve) => {
+          const drawerEl = document.querySelector('[data-testid="calendar-drawer"]');
+          const hideBtn = Array.from(drawerEl?.querySelectorAll('button') ?? []).find(
+            (b) => b.textContent?.trim() === 'Hide'
+          );
+          if (!hideBtn) throw new Error('Hide button missing');
+          const t0 = performance.now();
+          hideBtn.click();
+          requestAnimationFrame(() => {
+            const stillThere = !!document.querySelector('[data-testid="calendar-drawer"]');
+            if (stillThere) throw new Error('calendar drawer still mounted after Hide');
+            resolve(performance.now() - t0);
+          });
+        })
+    );
     await expect(drawer).toBeHidden();
+    expect(closeMs, `calendar hide first-frame should be instant (was ${closeMs.toFixed(1)} ms)`).toBeLessThan(100);
   });
 
   test('tactical bar toggles dual-pin Shoot This, Snap, Trails, and 24h/Zoom time scrubber', async ({

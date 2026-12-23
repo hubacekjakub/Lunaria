@@ -2,7 +2,6 @@
   import {
     WALK_MASK,
     type CandidateSpot,
-    type CelestialBody,
     type ComputeBackend,
     type HorizonProfile,
     type LandmarkConfig,
@@ -18,7 +17,6 @@
     activeLandmarkId: string;
     isCustomTarget: boolean;
     customTargetHeightM: number;
-    body: CelestialBody;
     altMinDeg: number;
     altMaxDeg: number;
     trailsOnly: boolean;
@@ -34,11 +32,11 @@
     adapterName: string;
     computeMs: number;
     computing: boolean;
+    horizonLoading?: boolean;
     onclose: () => void;
     onlocalitychange: (slug: string) => void;
     onlandmarkchange: (id: string) => void;
     oncustomheightchange: (h: number) => void;
-    onbodychange: (body: CelestialBody) => void;
     onaltmaxchange: (val: number) => void;
     ontrailschange: (val: boolean) => void;
     onbasemapchange: (kind: BasemapKind) => void;
@@ -52,7 +50,6 @@
     activeLandmarkId,
     isCustomTarget,
     customTargetHeightM,
-    body,
     altMinDeg,
     altMaxDeg,
     trailsOnly,
@@ -68,11 +65,11 @@
     adapterName,
     computeMs,
     computing,
+    horizonLoading = false,
     onclose,
     onlocalitychange,
     onlandmarkchange,
     oncustomheightchange,
-    onbodychange,
     onaltmaxchange,
     ontrailschange,
     onbasemapchange,
@@ -106,9 +103,15 @@
   </header>
 
   <div class="backend-bar mono" data-testid="compute-backend">
-    <span class={['dot', backend === 'WebGPU' ? 'gpu' : 'cpu']}></span>
+    <span class={['dot', backend === 'WebGPU' ? 'gpu' : 'cpu', computing && 'pulsing']}></span>
     <span class="backend-name" title={adapterName}>{backend}</span>
-    <span class="backend-ms">{computing ? '…' : `${computeMs.toFixed(0)} ms`}</span>
+    <span class="backend-ms">
+      {#if computing}
+        <span class="inline-spin" aria-hidden="true"></span>Computing…
+      {:else}
+        {computeMs.toFixed(0)} ms
+      {/if}
+    </span>
   </div>
 
   <div class="rail-section">
@@ -171,26 +174,6 @@
   </div>
 
   <div class="rail-section">
-    <div class="label">Celestial Body</div>
-    <div class="seg-row">
-      <button
-        type="button"
-        class={['seg-btn', body === 'moon' && 'active']}
-        onclick={() => onbodychange('moon')}
-      >
-        Moon
-      </button>
-      <button
-        type="button"
-        class={['seg-btn', body === 'sun' && 'active']}
-        onclick={() => onbodychange('sun')}
-      >
-        Sun
-      </button>
-    </div>
-  </div>
-
-  <div class="rail-section">
     <div class="label-row">
       <label class="label" for="alt-band">Horizon Alt Band</label>
       <span class="mono lunar">{altMinDeg.toFixed(1)}°–{altMaxDeg.toFixed(1)}°</span>
@@ -248,17 +231,25 @@
   </div>
 
   <!-- Embedded 360° Horizon Profile inside the right menu -->
-  <HorizonChart profile={horizonProfile} {body} {bodyState} {targetAzDeg} loading={computing} />
+  <HorizonChart profile={horizonProfile} {bodyState} {targetAzDeg} loading={computing || horizonLoading} />
 
   <div class="rail-section spots-panel">
     <div class="label-row">
       <span class="label">Ranked Spots</span>
-      <span class="mono muted">{candidates.length} found</span>
+      <span class="mono muted">
+        {#if computing}
+          <span class="inline-spin" aria-hidden="true"></span>Updating…
+        {:else}
+          {candidates.length} found
+        {/if}
+      </span>
     </div>
     {#if candidates.length === 0}
-      <div class="muted-note">No clear alignments in current horizon band / filter.</div>
+      <div class="muted-note">
+        {computing ? 'Scanning terrain alignments…' : 'No clear alignments in current horizon band / filter.'}
+      </div>
     {:else}
-      <div class="spot-list" data-testid="ranked-spots">
+      <div class={['spot-list', computing && 'dimmed']} data-testid="ranked-spots">
         {#each candidates as spot, i (`${i}-${spot.e_m.toFixed(0)}-${spot.n_m.toFixed(0)}`)}
           <button
             type="button"
@@ -348,6 +339,41 @@
 
   .backend-ms {
     color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .dot.pulsing {
+    animation: dot-pulse 1s ease-in-out infinite;
+  }
+
+  .inline-spin {
+    display: inline-block;
+    width: 9px;
+    height: 9px;
+    border-radius: 999px;
+    border: 1.5px solid rgba(186, 230, 253, 0.25);
+    border-top-color: var(--accent-cyan);
+    animation: rail-spin 0.7s linear infinite;
+    margin-right: 4px;
+    vertical-align: middle;
+  }
+
+  @keyframes rail-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  @keyframes dot-pulse {
+    0%,
+    100% {
+      opacity: 1;
+    }
+    50% {
+      opacity: 0.4;
+    }
   }
 
   .ghost-btn {
@@ -456,6 +482,11 @@
     display: flex;
     flex-direction: column;
     gap: 5px;
+    transition: opacity 150ms ease;
+  }
+
+  .spot-list.dimmed {
+    opacity: 0.6;
   }
 
   .spot-item {

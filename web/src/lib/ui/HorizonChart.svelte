@@ -1,15 +1,14 @@
 <script lang="ts">
-  import type { CelestialBody, HorizonProfile, TopocentricState } from '../compute/types';
+  import type { HorizonProfile, TopocentricState } from '../compute/types';
 
   interface Props {
     profile: HorizonProfile | null;
-    body: CelestialBody;
     bodyState: TopocentricState | null;
     targetAzDeg: number | null;
     loading?: boolean;
   }
 
-  let { profile, body, bodyState, targetAzDeg, loading = false }: Props = $props();
+  let { profile, bodyState, targetAzDeg, loading = false }: Props = $props();
 
   const W = 260;
   const H = 82;
@@ -53,7 +52,15 @@
 <div class="horizon-panel">
   <div class="label-row">
     <span class="label">360° Horizon Profile</span>
-    <span class="mono muted">{profile ? `${profile.bins} rays` : loading ? 'Computing…' : 'Click map'}</span>
+    <span class="mono muted">
+      {#if loading}
+        <span class="h-spin" aria-hidden="true"></span>Computing…
+      {:else if profile}
+        {profile.bins} rays
+      {:else}
+        Click map
+      {/if}
+    </span>
   </div>
   <svg viewBox={`0 0 ${W} ${H}`} class="horizon-svg" aria-label="360 degree horizon profile">
     <!-- 0° and 5° reference lines -->
@@ -86,13 +93,13 @@
         stroke-width="1.1"
       />
     {/if}
-    <!-- Celestial body dot at current scrubbed time -->
+    <!-- Moon dot at current scrubbed time -->
     {#if bodyX !== null && bodyY !== null}
       <circle
         cx={bodyX}
         cy={bodyY}
         r="4"
-        fill={body === 'moon' ? '#fef3c7' : '#fde047'}
+        fill="#fef3c7"
         stroke="#050811"
         stroke-width="1.2"
       />
@@ -134,6 +141,25 @@
   .muted {
     font-size: 11px;
     color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .h-spin {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    border: 1.5px solid rgba(186, 230, 253, 0.25);
+    border-top-color: var(--accent-cyan);
+    animation: h-spin 0.7s linear infinite;
+  }
+
+  @keyframes h-spin {
+    to {
+      transform: rotate(360deg);
+    }
   }
 
   .horizon-svg {

@@ -1,6 +1,5 @@
 <script lang="ts">
   import type {
-    CelestialBody,
     DayAlignmentSummary,
     DayEphemerisSummary,
     InverseParams,
@@ -25,7 +24,6 @@
     open: boolean;
     ready: boolean;
     dateStr: string;
-    body: CelestialBody;
     cacheKey: string;
     dayEphemeris: DayEphemerisSummary | null;
     targetName: string;
@@ -36,7 +34,6 @@
     obsElevOrthoM: number;
     inverseParams: InverseParams | null;
     getMonthEphemeris: (
-      body: CelestialBody,
       dayStarts: number[],
       dayDurations: number[],
       lat: number,
@@ -44,9 +41,8 @@
       elev: number,
       altMin: number,
       altMax: number
-    ) => DayEphemerisSummary[];
+    ) => Promise<DayEphemerisSummary[]>;
     scoreDaysAlignment: (
-      body: CelestialBody,
       params: InverseParams,
       dayNums: number[],
       dayStarts: number[],
@@ -56,7 +52,7 @@
       elev: number,
       altMin: number,
       altMax: number
-    ) => DayAlignmentSummary[];
+    ) => Promise<DayAlignmentSummary[]>;
     findNextFullMoonUtcMs: (fromUtcMs: number) => number;
     ontoggle: (open: boolean) => void;
     ondatechange: (nextDateStr: string) => void;
@@ -66,7 +62,6 @@
     open,
     ready,
     dateStr,
-    body,
     cacheKey,
     dayEphemeris,
     targetName,
@@ -90,12 +85,15 @@
 
   let monthEphemeris = $state<DayEphemerisSummary[]>([]);
   let monthAlignments = $state<Record<number, DayAlignmentSummary>>({});
+  let loadingEphem = $state(false);
   let sweeping = $state(false);
   let sweepProgress = $state(0);
 
-  // Cache results per (locality/landmark/body/month/band/trails) so revisiting months is instant.
+  // Cache results per (locality/landmark/month/band/trails) so revisiting months is instant.
+  const ephemCache = new Map<string, DayEphemerisSummary[]>();
   const alignCache = new Map<string, Record<number, DayAlignmentSummary>>();
   let sweepGen = 0;
+  let kickTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Keep calendar view synced when selected date changes externally (e.g., URL param or Full Moon jump).
   let lastSyncedDate = '';
@@ -135,9 +133,37 @@
 
   function runMonthSweep(): void {
     const gen = ++sweepGen;
-    if (!ready) return;
+    if (kickTimer) {
+      clearTimeout(kickTimer);
+      kickTimer = null;
+    }
+
+    // Immediate exit when hidden or not ready: open/hide stays instantaneous (< 16 ms).
+    if (!open || !ready) {
+      loadingEphem = false;
+      sweeping = false;
+      return;
+    }
 
     const totalDays = daysInMonth(viewYear, viewMonth);
+    const ephemKey = `${obsLatDeg.toFixed(3)},${obsLonDeg.toFixed(3)}|${altMinDeg}|${altMaxDeg}|${viewYear}-${viewMonth}`;
+    const cachedEphem = ephemCache.get(ephemKey);
+    const fullKey = `${cacheKey}|${viewYear}-${viewMonth}`;
+    const cachedAlign = alignCache.get(fullKey);
+
+    if (cachedEphem) {
+      monthEphemeris = cachedEphem;
+      loadingEphem = false;
+    }
+    if (cachedAlign) {
+      monthAlignments = cachedAlign;
+      sweeping = false;
+      sweepProgress = totalDays;
+    }
+    if (cachedEphem && (!inverseParams || cachedAlign)) {
+      return;
+    }
+
     const starts: number[] = [];
     const durations: number[] = [];
     for (let d = 1; d <= totalDays; d++) {
@@ -146,81 +172,86 @@
       durations.push(b.durationS);
     }
 
-    // Stage 1: Instant Moon phases & rise/set times (< 8 ms).
-    monthEphemeris = getMonthEphemeris(
-      body,
-      starts,
-      durations,
-      obsLatDeg,
-      obsLonDeg,
-      obsElevOrthoM,
-      altMinDeg,
-      altMaxDeg
-    );
-
-    if (!inverseParams || !open) {
-      sweeping = false;
-      return;
+    const paramsSnapshot = inverseParams ? { ...inverseParams, stride: 3 } : null;
+    if (!cachedEphem) loadingEphem = true;
+    if (paramsSnapshot && !cachedAlign) {
+      monthAlignments = {};
+      sweeping = true;
+      sweepProgress = 0;
     }
 
-    const fullKey = `${cacheKey}|${viewYear}-${viewMonth}`;
-    const cached = alignCache.get(fullKey);
-    if (cached) {
-      monthAlignments = cached;
-      sweeping = false;
-      sweepProgress = totalDays;
-      return;
-    }
+    // Yield one task so the drawer shell paints instantaneously before dispatching worker calls.
+    kickTimer = setTimeout(() => {
+      kickTimer = null;
+      void (async () => {
+        if (gen !== sweepGen || !open) return;
 
-    // Stage 2: Chunked non-blocking terrain-aware alignment sweep (4 days per rAF slice).
-    const paramsSnapshot = { ...inverseParams, stride: 3 };
-    const accum: Record<number, DayAlignmentSummary> = {};
-    monthAlignments = {};
-    sweeping = true;
-    sweepProgress = 0;
+        // Stage 1: Off-thread Moon phases & rise/set times.
+        if (!cachedEphem) {
+          try {
+            const ephem = await getMonthEphemeris(
+              starts,
+              durations,
+              obsLatDeg,
+              obsLonDeg,
+              obsElevOrthoM,
+              altMinDeg,
+              altMaxDeg
+            );
+            if (gen !== sweepGen || !open) return;
+            ephemCache.set(ephemKey, ephem);
+            monthEphemeris = ephem;
+          } finally {
+            if (gen === sweepGen) loadingEphem = false;
+          }
+        }
 
-    let cursor = 0;
-    const CHUNK = 4;
+        if (!paramsSnapshot || cachedAlign || gen !== sweepGen || !open) {
+          if (gen === sweepGen) sweeping = false;
+          return;
+        }
 
-    const step = () => {
-      if (gen !== sweepGen) return;
-      const end = Math.min(totalDays, cursor + CHUNK);
-      const dayNums: number[] = [];
-      const cStarts: number[] = [];
-      const cDurs: number[] = [];
-      for (let i = cursor; i < end; i++) {
-        dayNums.push(i + 1);
-        cStarts.push(starts[i]);
-        cDurs.push(durations[i]);
-      }
-      const res = scoreDaysAlignment(
-        body,
-        paramsSnapshot,
-        dayNums,
-        cStarts,
-        cDurs,
-        obsLatDeg,
-        obsLonDeg,
-        obsElevOrthoM,
-        altMinDeg,
-        altMaxDeg
-      );
-      for (const item of res) {
-        accum[item.day] = item;
-      }
-      monthAlignments = { ...accum };
-      cursor = end;
-      sweepProgress = cursor;
+        // Stage 2: Chunked off-thread terrain-aware alignment sweep (3 days per message).
+        const accum: Record<number, DayAlignmentSummary> = {};
+        const CHUNK = 3;
+        for (let cursor = 0; cursor < totalDays; cursor += CHUNK) {
+          if (gen !== sweepGen || !open) return;
+          const end = Math.min(totalDays, cursor + CHUNK);
+          const dayNums: number[] = [];
+          const cStarts: number[] = [];
+          const cDurs: number[] = [];
+          for (let i = cursor; i < end; i++) {
+            dayNums.push(i + 1);
+            cStarts.push(starts[i]);
+            cDurs.push(durations[i]);
+          }
+          const res = await scoreDaysAlignment(
+            paramsSnapshot,
+            dayNums,
+            cStarts,
+            cDurs,
+            obsLatDeg,
+            obsLonDeg,
+            obsElevOrthoM,
+            altMinDeg,
+            altMaxDeg
+          );
+          if (gen !== sweepGen || !open) return;
+          for (const item of res) {
+            accum[item.day] = item;
+          }
+          monthAlignments = { ...accum };
+          sweepProgress = end;
+          // Yield to keep click/hide events maximally responsive between chunks.
+          await new Promise<void>((r) => setTimeout(r, 0));
+        }
 
-      if (cursor < totalDays) {
-        requestAnimationFrame(step);
-      } else {
-        alignCache.set(fullKey, accum);
-        sweeping = false;
-      }
-    };
-
-    requestAnimationFrame(step);
+        if (gen === sweepGen && open) {
+          alignCache.set(fullKey, accum);
+          sweeping = false;
+        }
+      })();
+    }, 0);
   }
 
   $effect(() => {
@@ -228,10 +259,15 @@
     void open;
     void viewYear;
     void viewMonth;
-    void body;
     void cacheKey;
     void inverseParams;
     runMonthSweep();
+    return () => {
+      if (kickTimer) {
+        clearTimeout(kickTimer);
+        kickTimer = null;
+      }
+    };
   });
 
   const leadBlanks = $derived(mondayWeekdayIndex(viewYear, viewMonth, 1));
@@ -428,9 +464,25 @@
       {/each}
     </div>
 
-    {#if sweeping}
-      <div class="sweep-bar mono">
-        Scanning terrain visibility… {sweepProgress}/{totalDaysInView}
+    {#if loadingEphem || sweeping}
+      <div class="sweep-wrap" data-testid="calendar-progress">
+        <div class="sweep-bar mono">
+          {#if loadingEphem}
+            Loading Moon phases…
+          {:else}
+            Scanning terrain visibility… {sweepProgress}/{totalDaysInView}
+          {/if}
+        </div>
+        <div class="progress-track" aria-hidden="true">
+          {#if loadingEphem}
+            <div class="progress-indet"></div>
+          {:else}
+            <div
+              class="progress-fill"
+              style={`width: ${Math.min(100, Math.round((sweepProgress / Math.max(1, totalDaysInView)) * 100))}%`}
+            ></div>
+          {/if}
+        </div>
       </div>
     {/if}
 
@@ -454,7 +506,7 @@
 
         <div class="detail-grid mono">
           <span>
-            {body === 'moon' ? 'Moonrise' : 'Sunrise'}:
+            Moonrise:
             <strong>
               {activeDayEphem.rise_t_rel_s !== null
                 ? formatPragueTime(activeDayEphem.day_start_utc_ms + Math.round(activeDayEphem.rise_t_rel_s) * 1000)
@@ -462,7 +514,7 @@
             </strong>
           </span>
           <span>
-            {body === 'moon' ? 'Moonset' : 'Sunset'}:
+            Moonset:
             <strong>
               {activeDayEphem.set_t_rel_s !== null
                 ? formatPragueTime(activeDayEphem.day_start_utc_ms + Math.round(activeDayEphem.set_t_rel_s) * 1000)
@@ -498,7 +550,7 @@
 <style>
   .calendar-pill {
     position: absolute;
-    top: 12px;
+    top: 52px;
     left: 12px;
     display: inline-flex;
     align-items: center;
@@ -533,10 +585,10 @@
 
   .calendar-drawer {
     position: absolute;
-    top: 12px;
+    top: 52px;
     left: 12px;
     width: 296px;
-    max-height: calc(100% - 122px);
+    max-height: calc(100% - 166px);
     overflow-y: auto;
     padding: 10px 11px;
     border-radius: 10px;
@@ -750,11 +802,50 @@
     box-shadow: 0 0 6px rgba(254, 243, 199, 0.9);
   }
 
+  .sweep-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
   .sweep-bar {
     font-size: 10px;
     color: var(--text-lunar);
     text-align: center;
-    padding: 2px 0;
+  }
+
+  .progress-track {
+    position: relative;
+    height: 3px;
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.2);
+    overflow: hidden;
+  }
+
+  .progress-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #38bdf8, #fef3c7);
+    transition: width 160ms ease;
+  }
+
+  .progress-indet {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 40%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, transparent, #38bdf8, #fef3c7, transparent);
+    animation: cal-indet 1.1s ease-in-out infinite;
+  }
+
+  @keyframes cal-indet {
+    0% {
+      left: -40%;
+    }
+    100% {
+      left: 100%;
+    }
   }
 
   .day-detail {

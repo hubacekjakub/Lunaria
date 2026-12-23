@@ -1,11 +1,20 @@
-// Unified browser compute facade: prefers offscreen WebGPU WGSL kernels
-// and transparently falls back to `terrain-wasm` inside a dedicated Web Worker.
+// Unified browser compute facade:
+// - ALL heavy WASM work runs inside a dedicated Web Worker (`wasm-worker.ts`), which
+//   owns the SOLE `LocalityEngine` instance (zero duplicate `.lpk` RAM on main thread).
+// - Offscreen WebGPU WGSL compute accelerates `solveInverse` and `horizon360` when available.
+// - Main thread keeps only tiny stateless WASM exports (`body_state_json`, `next_full_moon_utc_ms`)
+//   plus pure-TS GRS80 ENU math and `innerDem` for instant 60 fps time scrubbing & map clicks.
 
-import initWasm, { LocalityEngine, next_full_moon_utc_ms } from '../wasm-pkg/terrain_wasm.js';
+import initWasm, { body_state_json, next_full_moon_utc_ms } from '../wasm-pkg/terrain_wasm.js';
+import {
+  enuToWgs84 as geoEnuToWgs84,
+  sampleGroundZFromGrid,
+  wgs84ToEnu as geoWgs84ToEnu,
+  type InnerDemGrid,
+} from './geo-enu';
 import type {
   BoundsWgs84,
   CandidateSpot,
-  CelestialBody,
   ComputeBackend,
   DayAlignmentSummary,
   DayEphemerisSummary,
@@ -23,8 +32,59 @@ import type {
 } from './types';
 import { WebGpuComputeRunner } from './webgpu-runner';
 
+interface WorkerLoadResponse {
+  metadata: PackMetadata;
+  origin: EnuOrigin;
+  bounds: BoundsWgs84;
+  hillshade: { width: number; height: number; rgba: ArrayBuffer };
+  innerGrid: {
+    width: number;
+    height: number;
+    originE: number;
+    originN: number;
+    cellM: number;
+    dem: ArrayBuffer;
+  };
+  viewfinderTerrain: {
+    innerW: number;
+    innerH: number;
+    innerOriginE: number;
+    innerOriginN: number;
+    innerCellM: number;
+    innerDem: ArrayBuffer;
+    innerCanopy: ArrayBuffer;
+    innerWalk: ArrayBuffer;
+    hasOuter: boolean;
+    outerW: number;
+    outerH: number;
+    outerOriginE: number;
+    outerOriginN: number;
+    outerCellM: number;
+    outerDem: ArrayBuffer | null;
+  };
+  gpuBuffers: {
+    innerW: number;
+    innerH: number;
+    innerOriginE: number;
+    innerOriginN: number;
+    innerCellM: number;
+    innerMaxLvl: number;
+    innerMaskU32: ArrayBuffer;
+    innerPyr: ArrayBuffer;
+    innerMetaU32: ArrayBuffer;
+    hasOuter: boolean;
+    outerW: number;
+    outerH: number;
+    outerOriginE: number;
+    outerOriginN: number;
+    outerCellM: number;
+    outerMaxLvl: number;
+    outerPyr: ArrayBuffer;
+    outerMetaU32: ArrayBuffer;
+  } | null;
+}
+
 export class LunariaComputeEngine {
-  private wasmEngine: LocalityEngine | null = null;
   private gpu: WebGpuComputeRunner | null = null;
   private worker: Worker | null = null;
   private workerSeq = 0;
@@ -32,16 +92,17 @@ export class LunariaComputeEngine {
     number,
     { resolve: (v: unknown) => void; reject: (e: Error) => void }
   >();
-  private initialized = false;
-  private lastPackBuf: ArrayBuffer | null = null;
-  private lastHillshadeStride = 4;
+  private wasmReady = false;
+  private origin: EnuOrigin | null = null;
+  private innerGrid: InnerDemGrid | null = null;
+
   public backend: ComputeBackend = 'WASM CPU';
   public adapterName = 'WASM CPU Worker';
 
   private async ensureWasm(): Promise<void> {
-    if (!this.initialized) {
+    if (!this.wasmReady) {
       await initWasm();
-      this.initialized = true;
+      this.wasmReady = true;
     }
   }
 
@@ -72,54 +133,80 @@ export class LunariaComputeEngine {
     });
   }
 
-  async loadPack(url: string, hillshadeStride = 4): Promise<LoadedLocalityInfo> {
+  async loadPack(url: string, hillshadeStride = 0): Promise<LoadedLocalityInfo> {
     await this.ensureWasm();
     const resp = await fetch(url);
     if (!resp.ok) {
       throw new Error(`Failed to fetch locality pack ${url} (HTTP ${resp.status})`);
     }
     const arrayBuf = await resp.arrayBuffer();
-    this.lastPackBuf = arrayBuf;
-    const bytes = new Uint8Array(arrayBuf);
+    const wantGpuBuffers = typeof navigator !== 'undefined' && 'gpu' in navigator;
 
-    // Always instantiate a local WASM engine for fast boundary math, ephemeris tracks & hillshade.
-    this.wasmEngine?.free();
-    this.wasmEngine = new LocalityEngine(bytes);
+    // Transfer raw `.lpk` bytes zero-copy to the dedicated background worker.
+    const loaded = await this.callWorker<WorkerLoadResponse>(
+      'load',
+      { bytes: arrayBuf, hillshadeStride, wantGpuBuffers },
+      [arrayBuf]
+    );
 
-    const metadata = JSON.parse(this.wasmEngine.metadata_json()) as PackMetadata;
-    const origin = JSON.parse(this.wasmEngine.origin_json()) as EnuOrigin;
-    const bounds = JSON.parse(this.wasmEngine.bounds_wgs84_json()) as BoundsWgs84;
-    const effectiveStride =
-      hillshadeStride > 0 ? hillshadeStride : bounds.cell_size_m >= 9.5 ? 2 : 4;
-    this.lastHillshadeStride = effectiveStride;
+    const innerDem = new Float32Array(loaded.innerGrid.dem);
+    this.origin = loaded.origin;
+    this.innerGrid = {
+      width: loaded.innerGrid.width,
+      height: loaded.innerGrid.height,
+      originE: loaded.innerGrid.originE,
+      originN: loaded.innerGrid.originN,
+      cellM: loaded.innerGrid.cellM,
+      dem: innerDem,
+    };
 
-    const hsRgba = this.wasmEngine.compute_hillshade_rgba(effectiveStride);
-    const hw = Math.ceil(bounds.inner_width / effectiveStride);
-    const hh = Math.ceil(bounds.inner_height / effectiveStride);
+    const viewfinderTerrain: ViewfinderTerrainData = {
+      innerW: loaded.viewfinderTerrain.innerW,
+      innerH: loaded.viewfinderTerrain.innerH,
+      innerOriginE: loaded.viewfinderTerrain.innerOriginE,
+      innerOriginN: loaded.viewfinderTerrain.innerOriginN,
+      innerCellM: loaded.viewfinderTerrain.innerCellM,
+      innerDem: new Float32Array(loaded.viewfinderTerrain.innerDem),
+      innerCanopy: new Float32Array(loaded.viewfinderTerrain.innerCanopy),
+      innerWalk: new Uint8Array(loaded.viewfinderTerrain.innerWalk),
+      hasOuter: loaded.viewfinderTerrain.hasOuter,
+      outerW: loaded.viewfinderTerrain.outerW,
+      outerH: loaded.viewfinderTerrain.outerH,
+      outerOriginE: loaded.viewfinderTerrain.outerOriginE,
+      outerOriginN: loaded.viewfinderTerrain.outerOriginN,
+      outerCellM: loaded.viewfinderTerrain.outerCellM,
+      outerDem: loaded.viewfinderTerrain.outerDem
+        ? new Float32Array(loaded.viewfinderTerrain.outerDem)
+        : null,
+    };
 
-    // Attempt WebGPU WGSL backend first.
+    // Attempt WebGPU WGSL backend using buffers transferred from the worker.
     this.gpu?.dispose();
-    this.gpu = await WebGpuComputeRunner.tryCreate({
-      innerW: this.wasmEngine.inner_width(),
-      innerH: this.wasmEngine.inner_height(),
-      innerOriginE: this.wasmEngine.inner_origin_e_m(),
-      innerOriginN: this.wasmEngine.inner_origin_n_m(),
-      innerCellM: this.wasmEngine.inner_cell_m(),
-      innerMaxLvl: this.wasmEngine.inner_surface_max_lvl(),
-      innerDem: this.wasmEngine.inner_dem_f32(),
-      innerMaskU32: this.wasmEngine.inner_walk_mask_u32(),
-      innerPyr: this.wasmEngine.inner_surface_pyramid_f32(),
-      innerMetaU32: this.wasmEngine.inner_mip_meta_u32(),
-      hasOuter: this.wasmEngine.has_outer(),
-      outerW: this.wasmEngine.outer_width(),
-      outerH: this.wasmEngine.outer_height(),
-      outerOriginE: this.wasmEngine.outer_origin_e_m(),
-      outerOriginN: this.wasmEngine.outer_origin_n_m(),
-      outerCellM: this.wasmEngine.outer_cell_m(),
-      outerMaxLvl: this.wasmEngine.outer_max_lvl(),
-      outerPyr: this.wasmEngine.outer_pyramid_f32(),
-      outerMetaU32: this.wasmEngine.outer_mip_meta_u32(),
-    });
+    this.gpu = null;
+    if (loaded.gpuBuffers) {
+      const gb = loaded.gpuBuffers;
+      this.gpu = await WebGpuComputeRunner.tryCreate({
+        innerW: gb.innerW,
+        innerH: gb.innerH,
+        innerOriginE: gb.innerOriginE,
+        innerOriginN: gb.innerOriginN,
+        innerCellM: gb.innerCellM,
+        innerMaxLvl: gb.innerMaxLvl,
+        innerDem, // queue.writeBuffer reads without detaching `this.innerGrid.dem`
+        innerMaskU32: new Uint32Array(gb.innerMaskU32),
+        innerPyr: new Float32Array(gb.innerPyr),
+        innerMetaU32: new Uint32Array(gb.innerMetaU32),
+        hasOuter: gb.hasOuter,
+        outerW: gb.outerW,
+        outerH: gb.outerH,
+        outerOriginE: gb.outerOriginE,
+        outerOriginN: gb.outerOriginN,
+        outerCellM: gb.outerCellM,
+        outerMaxLvl: gb.outerMaxLvl,
+        outerPyr: new Float32Array(gb.outerPyr),
+        outerMetaU32: new Uint32Array(gb.outerMetaU32),
+      });
+    }
 
     if (this.gpu) {
       this.backend = 'WebGPU';
@@ -127,98 +214,87 @@ export class LunariaComputeEngine {
     } else {
       this.backend = 'WASM CPU';
       this.adapterName = 'WASM CPU Worker';
-      // Send a copy to the dedicated CPU fallback Worker.
-      const copy = arrayBuf.slice(0);
-      await this.callWorker('load', { bytes: copy, hillshadeStride }, [copy]);
     }
 
     return {
-      metadata,
-      origin,
-      bounds,
+      metadata: loaded.metadata,
+      origin: loaded.origin,
+      bounds: loaded.bounds,
       backend: this.backend,
       adapterName: this.adapterName,
-      hillshade: { width: hw, height: hh, rgba: new Uint8ClampedArray(hsRgba) },
+      hillshade: {
+        width: loaded.hillshade.width,
+        height: loaded.hillshade.height,
+        rgba: new Uint8ClampedArray(loaded.hillshade.rgba),
+      },
+      viewfinderTerrain,
     };
   }
 
-  private reqEngine(): LocalityEngine {
-    if (!this.wasmEngine) throw new Error('LocalityEngine not loaded');
-    return this.wasmEngine;
+  private reqOrigin(): EnuOrigin {
+    if (!this.origin) throw new Error('LocalityEngine not loaded');
+    return this.origin;
+  }
+
+  private reqGrid(): InnerDemGrid {
+    if (!this.innerGrid) throw new Error('LocalityEngine not loaded');
+    return this.innerGrid;
   }
 
   wgs84ToEnu(latDeg: number, lonDeg: number): { east_m: number; north_m: number; up_m: number } {
-    return JSON.parse(this.reqEngine().wgs84_to_enu_json(latDeg, lonDeg));
+    return geoWgs84ToEnu(this.reqOrigin(), latDeg, lonDeg);
   }
 
   enuToWgs84(eastM: number, northM: number): { lat_deg: number; lon_deg: number } {
-    return JSON.parse(this.reqEngine().enu_to_wgs84_json(eastM, northM));
+    return geoEnuToWgs84(this.reqOrigin(), eastM, northM);
   }
 
   sampleGroundZ(eastM: number, northM: number): number {
-    return this.reqEngine().sample_ground_z(eastM, northM);
+    return sampleGroundZFromGrid(this.reqGrid(), eastM, northM);
   }
 
-  walkMaskAt(eastM: number, northM: number): number {
-    return this.reqEngine().walk_mask_at(eastM, northM);
+  innerCellM(): number {
+    return this.reqGrid().cellM;
   }
 
-  getViewfinderTerrain(innerStride = 8, outerStride = 8): ViewfinderTerrainData {
-    const e = this.reqEngine();
-    const rawIw = e.inner_width();
-    const rawIh = e.inner_height();
-    const rawICell = e.inner_cell_m();
-    const innerW = Math.ceil(rawIw / innerStride);
-    const innerH = Math.ceil(rawIh / innerStride);
-    const innerCellM = rawICell * innerStride;
-
-    const hasOuter = e.has_outer();
-    const rawOw = e.outer_width();
-    const rawOh = e.outer_height();
-    const rawOCell = e.outer_cell_m();
-    const outerW = hasOuter ? Math.ceil(rawOw / outerStride) : 0;
-    const outerH = hasOuter ? Math.ceil(rawOh / outerStride) : 0;
-    const outerCellM = hasOuter ? rawOCell * outerStride : 0;
-
-    return {
-      innerW,
-      innerH,
-      innerOriginE: e.inner_origin_e_m(),
-      innerOriginN: e.inner_origin_n_m(),
-      innerCellM,
-      innerDem: e.viewfinder_inner_dem_f32(innerStride),
-      innerCanopy: e.viewfinder_inner_canopy_max_f32(innerStride),
-      innerWalk: e.viewfinder_inner_walk_u8(innerStride),
-      hasOuter,
-      outerW,
-      outerH,
-      outerOriginE: e.outer_origin_e_m(),
-      outerOriginN: e.outer_origin_n_m(),
-      outerCellM,
-      outerDem: hasOuter ? e.viewfinder_outer_dem_f32(outerStride) : null,
-    };
+  /** Fast stateless Moon topocentric evaluation (< 0.1 ms) for 60 fps time-slider scrubbing. */
+  bodyStateAt(
+    utcUnixMs: number,
+    latDeg: number,
+    lonDeg: number,
+    elevOrthoM: number
+  ): TopocentricState {
+    const geoid = this.origin?.geoid_undulation_m ?? 45.0;
+    return JSON.parse(body_state_json('moon', utcUnixMs, latDeg, lonDeg, elevOrthoM + geoid));
   }
 
-  getTargetPatch(
+  findNextFullMoonUtcMs(fromUtcMs: number): number {
+    return next_full_moon_utc_ms(fromUtcMs);
+  }
+
+  async getTargetPatch(
     centerE: number,
     centerN: number,
     halfExtentM = 640,
     stepM = 10
-  ): TargetPatchData {
-    const e = this.reqEngine();
-    const size = Math.round((halfExtentM * 2) / stepM) + 1;
-    const dem = e.viewfinder_target_patch_f32(centerE, centerN, halfExtentM, stepM);
+  ): Promise<TargetPatchData> {
+    const res = await this.callWorker<{
+      size: number;
+      originE: number;
+      originN: number;
+      stepM: number;
+      dem: ArrayBuffer;
+    }>('target_patch', { centerE, centerN, halfExtentM, stepM });
     return {
-      size,
-      originE: centerE - halfExtentM,
-      originN: centerN - halfExtentM,
-      stepM,
-      dem,
+      size: res.size,
+      originE: res.originE,
+      originN: res.originN,
+      stepM: res.stepM,
+      dem: new Float32Array(res.dem),
     };
   }
 
-  buildHorizonTrack(
-    body: CelestialBody,
+  async buildHorizonTrack(
     dayStartUtcMs: number,
     obsLatDeg: number,
     obsLonDeg: number,
@@ -226,35 +302,19 @@ export class LunariaComputeEngine {
     altMinDeg: number,
     altMaxDeg: number,
     stepS = 60
-  ): TrackSample[] {
-    return JSON.parse(
-      this.reqEngine().build_horizon_track_json(
-        body,
-        dayStartUtcMs,
-        obsLatDeg,
-        obsLonDeg,
-        obsElevOrthoM,
-        altMinDeg,
-        altMaxDeg,
-        stepS
-      )
-    );
+  ): Promise<TrackSample[]> {
+    return this.callWorker<TrackSample[]>('build_horizon_track', {
+      dayStartUtcMs,
+      obsLatDeg,
+      obsLonDeg,
+      obsElevOrthoM,
+      altMinDeg,
+      altMaxDeg,
+      stepS,
+    });
   }
 
-  bodyStateAt(
-    body: CelestialBody,
-    utcUnixMs: number,
-    latDeg: number,
-    lonDeg: number,
-    elevOrthoM: number
-  ): TopocentricState {
-    return JSON.parse(
-      this.reqEngine().body_state_at_json(body, utcUnixMs, latDeg, lonDeg, elevOrthoM)
-    );
-  }
-
-  getDayEphemeris(
-    body: CelestialBody,
+  async getDayEphemeris(
     dayStartUtcMs: number,
     dayDurationS: number,
     obsLatDeg: number,
@@ -263,24 +323,20 @@ export class LunariaComputeEngine {
     altMinDeg: number,
     altMaxDeg: number,
     stepS = 120
-  ): DayEphemerisSummary {
-    return JSON.parse(
-      this.reqEngine().horizon_windows_json(
-        body,
-        dayStartUtcMs,
-        dayDurationS,
-        obsLatDeg,
-        obsLonDeg,
-        obsElevOrthoM,
-        altMinDeg,
-        altMaxDeg,
-        stepS
-      )
-    );
+  ): Promise<DayEphemerisSummary> {
+    return this.callWorker<DayEphemerisSummary>('day_ephemeris', {
+      dayStartUtcMs,
+      dayDurationS,
+      obsLatDeg,
+      obsLonDeg,
+      obsElevOrthoM,
+      altMinDeg,
+      altMaxDeg,
+      stepS,
+    });
   }
 
-  getMonthEphemeris(
-    body: CelestialBody,
+  async getMonthEphemeris(
     dayStartsUtcMs: number[],
     dayDurationsS: number[],
     obsLatDeg: number,
@@ -288,23 +344,19 @@ export class LunariaComputeEngine {
     obsElevOrthoM: number,
     altMinDeg: number,
     altMaxDeg: number
-  ): DayEphemerisSummary[] {
-    return JSON.parse(
-      this.reqEngine().month_ephemeris_json(
-        body,
-        new Float64Array(dayStartsUtcMs),
-        new Float64Array(dayDurationsS),
-        obsLatDeg,
-        obsLonDeg,
-        obsElevOrthoM,
-        altMinDeg,
-        altMaxDeg
-      )
-    );
+  ): Promise<DayEphemerisSummary[]> {
+    return this.callWorker<DayEphemerisSummary[]>('month_ephemeris', {
+      dayStartsUtcMs,
+      dayDurationsS,
+      obsLatDeg,
+      obsLonDeg,
+      obsElevOrthoM,
+      altMinDeg,
+      altMaxDeg,
+    });
   }
 
-  scoreDaysAlignment(
-    body: CelestialBody,
+  async scoreDaysAlignment(
     params: InverseParams,
     dayNumbers: number[],
     dayStartsUtcMs: number[],
@@ -314,48 +366,33 @@ export class LunariaComputeEngine {
     obsElevOrthoM: number,
     altMinDeg: number,
     altMaxDeg: number
-  ): DayAlignmentSummary[] {
-    return JSON.parse(
-      this.reqEngine().score_days_alignment_json(
-        body,
-        JSON.stringify(params),
-        new Uint32Array(dayNumbers),
-        new Float64Array(dayStartsUtcMs),
-        new Float64Array(dayDurationsS),
-        obsLatDeg,
-        obsLonDeg,
-        obsElevOrthoM,
-        altMinDeg,
-        altMaxDeg
-      )
-    );
+  ): Promise<DayAlignmentSummary[]> {
+    return this.callWorker<DayAlignmentSummary[]>('score_days_alignment', {
+      params,
+      dayNumbers,
+      dayStartsUtcMs,
+      dayDurationsS,
+      obsLatDeg,
+      obsLonDeg,
+      obsElevOrthoM,
+      altMinDeg,
+      altMaxDeg,
+    });
   }
 
-  findNextFullMoonUtcMs(fromUtcMs: number): number {
-    return next_full_moon_utc_ms(fromUtcMs);
+  async snapCameraTrail(
+    eastM: number,
+    northM: number,
+    maxRadiusM = 120
+  ): Promise<MagneticSnapResult> {
+    return this.callWorker<MagneticSnapResult>('snap_trail', { eastM, northM, maxRadiusM });
   }
 
-  snapCameraTrail(eastM: number, northM: number, maxRadiusM = 120): MagneticSnapResult {
-    return JSON.parse(this.reqEngine().snap_camera_trail_json(eastM, northM, maxRadiusM));
-  }
-
-  innerCellM(): number {
-    return this.reqEngine().inner_cell_m();
-  }
-
-  private async fallbackToWorker(): Promise<void> {
+  private fallbackToWorker(): void {
     this.gpu?.dispose();
     this.gpu = null;
     this.backend = 'WASM CPU';
     this.adapterName = 'WASM CPU Worker';
-    if (this.lastPackBuf) {
-      const copy = this.lastPackBuf.slice(0);
-      await this.callWorker(
-        'load',
-        { bytes: copy, hillshadeStride: this.lastHillshadeStride },
-        [copy]
-      );
-    }
   }
 
   async solveInverse(
@@ -363,41 +400,45 @@ export class LunariaComputeEngine {
     track: TrackSample[],
     topK = 5
   ): Promise<InverseResult> {
-    const engine = this.reqEngine();
+    const grid = this.reqGrid();
     if (this.gpu) {
       try {
         const t0 = performance.now();
-        const skyClearances = engine.precompute_sky_clearances_f32(
-          JSON.stringify(params),
-          JSON.stringify(track)
-        );
+        const skyBuf = await this.callWorker<ArrayBuffer>('precompute_sky_clearances', {
+          params,
+          track,
+        });
+        const skyClearances = new Float32Array(skyBuf);
         const gpuOut = await this.gpu.runInverse(params, track, skyClearances);
-        const topCandidates = JSON.parse(
-          engine.rank_candidates_from_buffers_json(
-            JSON.stringify(params),
-            gpuOut.scores,
-            gpuOut.bestTRelS,
-            gpuOut.width,
-            gpuOut.height,
-            topK
-          )
-        ) as CandidateSpot[];
+        // Transfer `scores` and `bestTRelS` zero-copy to the worker for candidate ranking.
+        const topCandidates = await this.callWorker<CandidateSpot[]>(
+          'rank_candidates',
+          {
+            params,
+            scores: gpuOut.scores.buffer,
+            bestTRelS: gpuOut.bestTRelS.buffer,
+            outW: gpuOut.width,
+            outH: gpuOut.height,
+            topK,
+          },
+          [gpuOut.scores.buffer, gpuOut.bestTRelS.buffer]
+        );
         const dt = performance.now() - t0;
         return {
           width: gpuOut.width,
           height: gpuOut.height,
-          origin_e_m: engine.inner_origin_e_m(),
-          origin_n_m: engine.inner_origin_n_m(),
-          cell_size_m: engine.inner_cell_m() * Math.max(1, params.stride),
+          origin_e_m: grid.originE,
+          origin_n_m: grid.originN,
+          cell_size_m: grid.cellM * Math.max(1, params.stride),
           rgba: gpuOut.rgba,
-          scores: gpuOut.scores,
-          best_t_rel_s: gpuOut.bestTRelS,
+          scores: new Float32Array(0),
+          best_t_rel_s: new Float32Array(0),
           top_candidates: topCandidates,
           backend: 'WebGPU',
           computeMs: dt,
         };
       } catch {
-        await this.fallbackToWorker();
+        this.fallbackToWorker();
       }
     }
 
@@ -435,8 +476,7 @@ export class LunariaComputeEngine {
     bins = 360,
     includeCanopy = true
   ): Promise<HorizonProfile> {
-    const engine = this.reqEngine();
-    const groundZ = engine.sample_ground_z(obsE, obsN);
+    const groundZ = this.sampleGroundZ(obsE, obsN);
     const obsZ = (Number.isFinite(groundZ) ? groundZ : 0) + 1.7;
     if (this.gpu && includeCanopy) {
       try {
@@ -450,7 +490,7 @@ export class LunariaComputeEngine {
           distances_m: gpuOut.distances_m,
         };
       } catch {
-        await this.fallbackToWorker();
+        this.fallbackToWorker();
       }
     }
     return this.callWorker<HorizonProfile>('horizon', { obsE, obsN, bins, includeCanopy });
@@ -461,7 +501,8 @@ export class LunariaComputeEngine {
     this.gpu = null;
     this.worker?.terminate();
     this.worker = null;
-    this.wasmEngine?.free();
-    this.wasmEngine = null;
+    this.workerPending.clear();
+    this.origin = null;
+    this.innerGrid = null;
   }
 }
