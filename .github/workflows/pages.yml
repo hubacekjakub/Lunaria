@@ -31,13 +31,14 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      - run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+      - uses: taiki-e/install-action@wasm-pack
       - run: npm ci
       - run: npm run build:wasm
       - name: Build static site with GitHub Pages base path
         env:
           VITE_BASE_PATH: /${{ github.event.repository.name }}/
         run: npm run build
+      - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
           path: web/dist

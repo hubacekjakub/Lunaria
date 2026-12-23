@@ -1,5 +1,7 @@
 # Lunaria — Czech Terrain-Aware Sun & Moon Shot Planner
 
+**Live Demo:** [https://hubacekjakub.github.io/Lunaria/](https://hubacekjakub.github.io/Lunaria/)
+
 A deterministic geospatial compute and 3D telephoto planning tool for Czech Republic photography localities. Combines official **ČÚZK** terrain, surface, and planimetry data (`DMR 4G`, `DMP OK`, `ZABAGED®`) with pure-Rust ephemeris (`solar-ephemeris = "0.2.0"`), local metric **East-North-Up (ENU)** hierarchical ray-marching, **WebGPU WGSL / WASM** compute parity, a Moonlight-styled **MapLibre GL JS `6.23.0`** map, and an Unreal-style **Three.js `0.188.0` `WebGPURenderer`** telephoto viewfinder.
 
 ![Lunaria interactive workflow — Pálava Děvičky, Prague Vyšehrad, and Hrad Trosky](docs/assets/lunaria-demo.gif)
