@@ -21,7 +21,7 @@ use terrain_core::{
     InverseParams, LocalityCatalog, LocalityPack,
 };
 use tower::ServiceExt;
-use tower_http::{cors::CorsLayer, services::ServeFile};
+use tower_http::{cors::CorsLayer, services::{ServeDir, ServeFile}};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -214,12 +214,21 @@ async fn post_inverse(
 }
 
 pub fn build_router(state: AppState) -> Router {
-    Router::new()
+    build_router_with_static(state, None)
+}
+
+pub fn build_router_with_static(state: AppState, static_dir: Option<PathBuf>) -> Router {
+    let router = Router::new()
         .route("/api/health", get(health))
         .route("/api/localities", get(list_localities))
         .route("/packs/{slug}", get(serve_pack))
         .route("/api/horizon", post(post_horizon))
         .route("/api/inverse", post(post_inverse))
         .layer(CorsLayer::permissive())
-        .with_state(state)
+        .with_state(state);
+
+    match static_dir {
+        Some(dir) if dir.is_dir() => router.fallback_service(ServeDir::new(dir)),
+        _ => router,
+    }
 }

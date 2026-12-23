@@ -1,0 +1,11 @@
+.git
+.github
+target
+data/cache
+data/raw
+web/node_modules
+web/dist
+web/src/lib/wasm-pkg
+web/test-results
+web/playwright-report
+docs/assets
