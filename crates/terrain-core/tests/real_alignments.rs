@@ -178,8 +178,9 @@ fn real_czech_alignments_across_all_four_localities() {
     }
 
     // 3. Český ráj — Hrad Trosky (2026-12-23 Moonset + trails_only + far-horizon Krkonoše check)
+    //    Twin volcanic towers (Panna/Baba) span ~75 m around the saddle anchor.
     if let Some(trosky) = load_pack("trosky") {
-        let res = run_case(&trosky, "trosky", CelestialBody::Moon, winter_ms, 0.0, 5.0, false, 25.0);
+        let res = run_case(&trosky, "trosky", CelestialBody::Moon, winter_ms, 0.0, 5.0, false, 75.0);
         assert_walkable_candidates(&res, false);
         let top = &res.top_candidates[0];
         assert!(
@@ -188,7 +189,7 @@ fn real_czech_alignments_across_all_four_localities() {
             top.dist_m
         );
 
-        let res_trails = run_case(&trosky, "trosky", CelestialBody::Moon, winter_ms, 0.0, 5.0, true, 25.0);
+        let res_trails = run_case(&trosky, "trosky", CelestialBody::Moon, winter_ms, 0.0, 5.0, true, 75.0);
         assert_walkable_candidates(&res_trails, true);
 
         // Far-horizon check from open point above Trosky toward Krkonoše/Sněžka (NE/E 45°–80°).

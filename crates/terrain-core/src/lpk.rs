@@ -38,6 +38,12 @@ pub mod section_kind {
     pub const OUTER_DEM_Q16: u16 = 6;
     pub const OUTER_MAX_MIP_F32: u16 = 7;
     pub const METADATA_JSON: u16 = 8;
+    /// Compact row-wise ZigZag delta + byte-plane split `u16` DEM (`0.10 m` default).
+    pub const INNER_DEM_Q16_DELTA: u16 = 9;
+    /// Compact `u8` peak canopy obstruction height in whole meters (`0..=255 m`).
+    pub const INNER_CANOPY_U8_M: u16 = 10;
+    /// Compact row-wise ZigZag delta + byte-plane split outer `u16` DEM (`0.50 m` default).
+    pub const OUTER_DEM_Q16_DELTA: u16 = 11;
 }
 
 /// Compression codes stored in `SectionEntry.compression`.
@@ -292,13 +298,16 @@ pub struct LocalityPack {
 pub struct LpkWriteOptions {
     pub compress_zstd: bool,
     pub dem_q16_scale_m: f32,
+    /// When `true`, emit compact ZigZag row-delta byte-plane DEM (`9`/`11`) and `u8` canopy (`10`).
+    pub compact_delta: bool,
 }
 
 impl Default for LpkWriteOptions {
     fn default() -> Self {
         Self {
             compress_zstd: true,
-            dem_q16_scale_m: 0.025,
+            dem_q16_scale_m: 0.10,
+            compact_delta: true,
         }
     }
 }
@@ -337,14 +346,25 @@ impl LocalityPack {
     pub fn to_bytes(&self, opts: LpkWriteOptions) -> Result<Vec<u8>, LpkError> {
         let mut sections: Vec<(u16, Vec<u8>)> = Vec::with_capacity(5);
 
-        sections.push((
-            section_kind::INNER_DEM_Q16,
-            encode_dem_q16(&self.inner.header, &self.inner.dem_m, opts.dem_q16_scale_m),
-        ));
-        sections.push((
-            section_kind::INNER_CANOPY_U16_DM,
-            encode_canopy_u16_dm(&self.inner.header, &self.inner.canopy_m),
-        ));
+        if opts.compact_delta {
+            sections.push((
+                section_kind::INNER_DEM_Q16_DELTA,
+                encode_dem_q16_delta(&self.inner.header, &self.inner.dem_m, opts.dem_q16_scale_m),
+            ));
+            sections.push((
+                section_kind::INNER_CANOPY_U8_M,
+                encode_canopy_u8_m(&self.inner.header, &self.inner.canopy_m),
+            ));
+        } else {
+            sections.push((
+                section_kind::INNER_DEM_Q16,
+                encode_dem_q16(&self.inner.header, &self.inner.dem_m, opts.dem_q16_scale_m),
+            ));
+            sections.push((
+                section_kind::INNER_CANOPY_U16_DM,
+                encode_canopy_u16_dm(&self.inner.header, &self.inner.canopy_m),
+            ));
+        }
         sections.push((
             section_kind::INNER_WALK_MASK_U8,
             encode_walk_mask(&self.inner.header, &self.inner.walk_mask),
@@ -353,10 +373,17 @@ impl LocalityPack {
         let mut flags = 0u16;
         if let Some(outer) = &self.outer {
             flags |= FLAG_HAS_OUTER_RING;
-            sections.push((
-                section_kind::OUTER_DEM_Q16,
-                encode_dem_q16(&outer.header, &outer.dem_m, opts.dem_q16_scale_m),
-            ));
+            if opts.compact_delta {
+                sections.push((
+                    section_kind::OUTER_DEM_Q16_DELTA,
+                    encode_dem_q16_delta(&outer.header, &outer.dem_m, opts.dem_q16_scale_m.max(0.5)),
+                ));
+            } else {
+                sections.push((
+                    section_kind::OUTER_DEM_Q16,
+                    encode_dem_q16(&outer.header, &outer.dem_m, opts.dem_q16_scale_m),
+                ));
+            }
         }
 
         let meta_bytes = serde_json::to_vec(&self.metadata)?;
@@ -464,27 +491,39 @@ impl LocalityPack {
             entries.iter().copied().find(|e| e.kind == kind)
         };
 
-        let (inner_hdr, inner_dem) = if let Some(entry) = find_section(section_kind::INNER_DEM_Q16) {
-            let raw = read_section_bytes(bytes, entry)?;
-            decode_dem_q16(entry.kind, &raw)?
-        } else if let Some(entry) = find_section(section_kind::INNER_DEM_F32) {
-            let raw = read_section_bytes(bytes, entry)?;
-            decode_dem_f32(entry.kind, &raw)?
-        } else {
-            return Err(LpkError::MissingSection(section_kind::INNER_DEM_Q16));
-        };
+        let (inner_hdr, inner_dem) =
+            if let Some(entry) = find_section(section_kind::INNER_DEM_Q16_DELTA) {
+                let raw = read_section_bytes(bytes, entry)?;
+                decode_dem_q16_delta(entry.kind, &raw)?
+            } else if let Some(entry) = find_section(section_kind::INNER_DEM_Q16) {
+                let raw = read_section_bytes(bytes, entry)?;
+                decode_dem_q16(entry.kind, &raw)?
+            } else if let Some(entry) = find_section(section_kind::INNER_DEM_F32) {
+                let raw = read_section_bytes(bytes, entry)?;
+                decode_dem_f32(entry.kind, &raw)?
+            } else {
+                return Err(LpkError::MissingSection(section_kind::INNER_DEM_Q16));
+            };
 
-        let canopy_entry = find_section(section_kind::INNER_CANOPY_U16_DM)
-            .ok_or(LpkError::MissingSection(section_kind::INNER_CANOPY_U16_DM))?;
         let (_, inner_canopy) =
-            decode_canopy_u16_dm(canopy_entry.kind, &read_section_bytes(bytes, canopy_entry)?)?;
+            if let Some(entry) = find_section(section_kind::INNER_CANOPY_U8_M) {
+                decode_canopy_u8_m(entry.kind, &read_section_bytes(bytes, entry)?)?
+            } else if let Some(entry) = find_section(section_kind::INNER_CANOPY_U16_DM) {
+                decode_canopy_u16_dm(entry.kind, &read_section_bytes(bytes, entry)?)?
+            } else {
+                return Err(LpkError::MissingSection(section_kind::INNER_CANOPY_U16_DM));
+            };
 
         let mask_entry = find_section(section_kind::INNER_WALK_MASK_U8)
             .ok_or(LpkError::MissingSection(section_kind::INNER_WALK_MASK_U8))?;
         let (_, inner_mask) =
             decode_walk_mask(mask_entry.kind, &read_section_bytes(bytes, mask_entry)?)?;
 
-        let outer = if let Some(entry) = find_section(section_kind::OUTER_DEM_Q16) {
+        let outer = if let Some(entry) = find_section(section_kind::OUTER_DEM_Q16_DELTA) {
+            let raw = read_section_bytes(bytes, entry)?;
+            let (outer_hdr, outer_dem) = decode_dem_q16_delta(entry.kind, &raw)?;
+            Some(OuterTerrain::new(outer_hdr, outer_dem))
+        } else if let Some(entry) = find_section(section_kind::OUTER_DEM_Q16) {
             let raw = read_section_bytes(bytes, entry)?;
             let (outer_hdr, outer_dem) = decode_dem_q16(entry.kind, &raw)?;
             Some(OuterTerrain::new(outer_hdr, outer_dem))
@@ -660,6 +699,137 @@ fn decode_dem_q16(kind: u16, raw: &[u8]) -> Result<(GridHeader, Vec<f32>), LpkEr
     Ok((hdr, out))
 }
 
+/// Encode quantized DEM as row-wise ZigZag signed 16-bit deltas split into `[lo_plane..., hi_plane...]`.
+/// Preserves exact `u16::MAX` NaN sentinel as a separate rare-delta sentinel when encountered:
+/// since all real elevations are quantized to `0..=65533`, `q == 65534` encodes NaN directly
+/// with zero bit-loss.
+fn encode_dem_q16_delta(base_hdr: &GridHeader, dem_m: &[f32], default_scale_m: f32) -> Vec<u8> {
+    let mut min_z = f32::INFINITY;
+    let mut max_z = f32::NEG_INFINITY;
+    for &z in dem_m {
+        if z.is_finite() {
+            min_z = min_z.min(z);
+            max_z = max_z.max(z);
+        }
+    }
+    let (z_base, z_scale) = if !min_z.is_finite() {
+        (0.0, default_scale_m)
+    } else {
+        let range = (max_z - min_z).max(0.0);
+        let min_scale_for_range = range / 65533.0;
+        let scale = default_scale_m.max(min_scale_for_range);
+        (min_z, scale)
+    };
+
+    let w = base_hdr.width as usize;
+    let h = base_hdr.height as usize;
+    let count = w * h;
+    let hdr = GridHeader {
+        z_base_m: z_base,
+        z_scale_m: z_scale,
+        mip_levels: 1,
+        ..*base_hdr
+    };
+
+    let mut out = Vec::with_capacity(LPK_GRID_HEADER_BYTES + count * 2);
+    hdr.encode(&mut out);
+    let mut lo = vec![0u8; count];
+    let mut hi = vec![0u8; count];
+
+    for y in 0..h {
+        let mut prev: u16 = 0;
+        let row_off = y * w;
+        for x in 0..w {
+            let z = dem_m[row_off + x];
+            let q = if z.is_finite() {
+                ((z - z_base) / z_scale).round().clamp(0.0, 65533.0) as u16
+            } else {
+                65534u16
+            };
+            let diff = q.wrapping_sub(prev) as i16;
+            let zz = ((diff << 1) ^ (diff >> 15)) as u16;
+            lo[row_off + x] = (zz & 0xFF) as u8;
+            hi[row_off + x] = (zz >> 8) as u8;
+            prev = q;
+        }
+    }
+    out.extend_from_slice(&lo);
+    out.extend_from_slice(&hi);
+    out
+}
+
+fn decode_dem_q16_delta(kind: u16, raw: &[u8]) -> Result<(GridHeader, Vec<f32>), LpkError> {
+    let hdr = GridHeader::decode(raw)?;
+    let w = hdr.width as usize;
+    let h = hdr.height as usize;
+    let count = w * h;
+    let expected = LPK_GRID_HEADER_BYTES + count * 2;
+    if raw.len() != expected {
+        return Err(LpkError::InvalidPayloadLen {
+            kind,
+            expected,
+            actual: raw.len(),
+        });
+    }
+    let lo = &raw[LPK_GRID_HEADER_BYTES..LPK_GRID_HEADER_BYTES + count];
+    let hi = &raw[LPK_GRID_HEADER_BYTES + count..];
+    let mut out = Vec::with_capacity(count);
+    for y in 0..h {
+        let mut prev: u16 = 0;
+        let row_off = y * w;
+        for x in 0..w {
+            let zz = (lo[row_off + x] as u16) | ((hi[row_off + x] as u16) << 8);
+            let diff = ((zz >> 1) as i16) ^ -((zz & 1) as i16);
+            let q = prev.wrapping_add(diff as u16);
+            prev = q;
+            if q >= 65534u16 {
+                out.push(f32::NAN);
+            } else {
+                out.push(hdr.z_base_m + (q as f32) * hdr.z_scale_m);
+            }
+        }
+    }
+    Ok((hdr, out))
+}
+
+fn encode_canopy_u8_m(base_hdr: &GridHeader, canopy_m: &[f32]) -> Vec<u8> {
+    let hdr = GridHeader {
+        z_base_m: 0.0,
+        z_scale_m: 1.0,
+        mip_levels: 1,
+        ..*base_hdr
+    };
+    let mut out = Vec::with_capacity(LPK_GRID_HEADER_BYTES + canopy_m.len());
+    hdr.encode(&mut out);
+    for &h in canopy_m {
+        let q = if h.is_finite() {
+            h.max(0.0).round().clamp(0.0, 255.0) as u8
+        } else {
+            0
+        };
+        out.push(q);
+    }
+    out
+}
+
+fn decode_canopy_u8_m(kind: u16, raw: &[u8]) -> Result<(GridHeader, Vec<f32>), LpkError> {
+    let hdr = GridHeader::decode(raw)?;
+    let count = hdr.cell_count();
+    let expected = LPK_GRID_HEADER_BYTES + count;
+    if raw.len() != expected {
+        return Err(LpkError::InvalidPayloadLen {
+            kind,
+            expected,
+            actual: raw.len(),
+        });
+    }
+    let out = raw[LPK_GRID_HEADER_BYTES..]
+        .iter()
+        .map(|&v| hdr.z_base_m + (v as f32) * hdr.z_scale_m)
+        .collect();
+    Ok((hdr, out))
+}
+
 fn decode_dem_f32(kind: u16, raw: &[u8]) -> Result<(GridHeader, Vec<f32>), LpkError> {
     let hdr = GridHeader::decode(raw)?;
     let count = hdr.cell_count();
@@ -824,6 +994,7 @@ mod tests {
                 .to_bytes(LpkWriteOptions {
                     compress_zstd,
                     dem_q16_scale_m: 0.025,
+                    compact_delta: false,
                 })
                 .expect("encode lpk");
             assert_eq!(&bytes[0..8], &LPK_MAGIC);
@@ -864,5 +1035,28 @@ mod tests {
             LocalityPack::from_bytes(&bytes2),
             Err(LpkError::SectionCrcMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn lpk_compact_delta_and_u8_canopy_roundtrip() {
+        let pack = build_ridge_and_pillar();
+        let bytes = pack
+            .to_bytes(LpkWriteOptions {
+                compress_zstd: true,
+                dem_q16_scale_m: 0.10,
+                compact_delta: true,
+            })
+            .expect("encode compact lpk");
+        let decoded = LocalityPack::from_bytes(&bytes).expect("decode compact lpk");
+        for (&orig, &got) in pack.inner.dem_m.iter().zip(decoded.inner.dem_m.iter()) {
+            if orig.is_nan() {
+                assert!(got.is_nan());
+            } else {
+                assert!((orig - got).abs() <= 0.101, "delta dem err: {orig} vs {got}");
+            }
+        }
+        for (&orig, &got) in pack.inner.canopy_m.iter().zip(decoded.inner.canopy_m.iter()) {
+            assert!((orig - got).abs() <= 1.0, "u8 canopy err: {orig} vs {got}");
+        }
     }
 }

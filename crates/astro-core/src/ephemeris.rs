@@ -250,6 +250,257 @@ impl EphemerisProvider for SolarEphemerisProvider {
     }
 }
 
+/// Mean synodic lunar month in days.
+const SYNODIC_MONTH_DAYS: f64 = 29.530_588_853;
+
+/// Geocentric/topocentric lunar phase descriptor for calendar and telemetry UI.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MoonPhaseInfo {
+    /// Synodic phase fraction in `[0.0, 1.0)`: `0.0` = New, `0.25` = First Quarter,
+    /// `0.5` = Full, `0.75` = Last Quarter.
+    pub phase_fraction: f64,
+    /// Illuminated fraction in `[0.0, 1.0]`.
+    pub illumination: f64,
+    /// Approximate lunar age in synodic days (`phase_fraction * 29.530588853`).
+    pub age_days: f64,
+    /// `true` while waxing (`phase_fraction < 0.5`).
+    pub is_waxing: bool,
+    /// Topocentric lunar angular semi-diameter in arcminutes.
+    pub semi_diam_arcmin: f64,
+}
+
+/// Contiguous time span inside a day where the body stays inside `[alt_min_deg, alt_max_deg]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HorizonWindow {
+    /// Start offset in seconds from `day_start_utc_ms`.
+    pub start_t_rel_s: f32,
+    /// End offset in seconds from `day_start_utc_ms`.
+    pub end_t_rel_s: f32,
+    /// Midpoint/representative offset in seconds from `day_start_utc_ms`.
+    pub peak_t_rel_s: f32,
+    /// `"rise"`, `"set"`, or `"graze"`.
+    pub kind: String,
+}
+
+/// Daily ephemeris summary powering both the Moonlight Calendar and 24h bottom timeline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DayEphemerisSummary {
+    pub day: u32,
+    pub day_start_utc_ms: i64,
+    pub moon_phase: MoonPhaseInfo,
+    /// `"new"`, `"first_quarter"`, `"full"`, `"last_quarter"`, or `None`.
+    pub major_phase: Option<String>,
+    /// Refracted upward `0°` crossing in seconds from `day_start_utc_ms`.
+    pub rise_t_rel_s: Option<f32>,
+    /// Refracted downward `0°` crossing in seconds from `day_start_utc_ms`.
+    pub set_t_rel_s: Option<f32>,
+    /// Pre-calculated horizon-proximity spans where the body is inside `[alt_min_deg, alt_max_deg]`.
+    pub horizon_windows: Vec<HorizonWindow>,
+    pub horizon_sample_count: u32,
+}
+
+fn lunar_phase_fraction_at(utc_unix_ms: i64) -> f64 {
+    let unix_s = (utc_unix_ms as f64) * 1e-3;
+    let jd_utc = se_time::jd_from_unix(unix_s);
+    let delta_t = se_time::delta_t_seconds(se_time::year_from_jd(jd_utc));
+    let jd_tt = jd_utc + delta_t / 86_400.0;
+    let t_cent = se_time::centuries(jd_tt);
+    let (dpsi_deg, _deps_deg) = se_time::nutation_deg(t_cent);
+    let (sun_lon_deg, _, _) = planets::sun_apparent_ecliptic(jd_tt, dpsi_deg);
+    let (moon_lon_deg, _, _) = elpmpp02::moon_apparent_ecliptic(jd_tt, dpsi_deg);
+    (moon_lon_deg - sun_lon_deg).rem_euclid(360.0) / 360.0
+}
+
+/// Compute exact lunar phase metadata for an observer at `utc_unix_ms`.
+pub fn moon_phase_at(utc_unix_ms: i64, obs: &ObserverGeo) -> MoonPhaseInfo {
+    let phase_fraction = lunar_phase_fraction_at(utc_unix_ms);
+    let state = SolarEphemerisProvider::new().body_state(CelestialBody::Moon, utc_unix_ms, obs);
+    MoonPhaseInfo {
+        phase_fraction,
+        illumination: state.illumination,
+        age_days: phase_fraction * SYNODIC_MONTH_DAYS,
+        is_waxing: phase_fraction < 0.5,
+        semi_diam_arcmin: state.semi_diam_rad.to_degrees() * 60.0,
+    }
+}
+
+/// Detect whether `phase_fraction` crosses `0.0`, `0.25`, `0.5`, or `0.75` between `f0` and `f1`.
+fn detect_major_phase_crossing(f0: f64, f1: f64) -> Option<&'static str> {
+    let mut end = f1;
+    if end < f0 {
+        end += 1.0;
+    }
+    let targets = [
+        (0.0, "new"),
+        (0.25, "first_quarter"),
+        (0.5, "full"),
+        (0.75, "last_quarter"),
+        (1.0, "new"),
+    ];
+    for (t, label) in targets {
+        if f0 <= t && t < end {
+            return Some(label);
+        }
+    }
+    None
+}
+
+/// Group sorted horizon-band `TrackSample` entries into contiguous rise/set/graze windows.
+pub fn extract_horizon_windows(track: &[TrackSample], step_s: f32) -> Vec<HorizonWindow> {
+    if track.is_empty() {
+        return Vec::new();
+    }
+    let gap_thresh = (step_s * 2.5).max(300.0);
+    let mut windows = Vec::new();
+    let mut start_idx = 0usize;
+
+    for i in 1..=track.len() {
+        let is_break = i == track.len() || (track[i].t_rel_s - track[i - 1].t_rel_s) > gap_thresh;
+        if is_break {
+            let slice = &track[start_idx..i];
+            let first = slice.first().unwrap();
+            let last = slice.last().unwrap();
+            let delta_alt = last.alt_rad - first.alt_rad;
+            let kind = if delta_alt > 0.004 {
+                "rise"
+            } else if delta_alt < -0.004 {
+                "set"
+            } else {
+                "graze"
+            };
+            let peak_t = 0.5 * (first.t_rel_s + last.t_rel_s);
+            windows.push(HorizonWindow {
+                start_t_rel_s: first.t_rel_s,
+                end_t_rel_s: last.t_rel_s,
+                peak_t_rel_s: peak_t,
+                kind: kind.to_string(),
+            });
+            start_idx = i;
+        }
+    }
+    windows
+}
+
+/// Compute a single local day's ephemeris summary (Moon phase, syzygy crossing,
+/// refracted rise/set times, horizon-proximity windows) and its filtered `TrackSample`s.
+#[allow(clippy::too_many_arguments)]
+pub fn day_ephemeris_summary<E: EphemerisProvider>(
+    provider: &E,
+    body: CelestialBody,
+    obs: &ObserverGeo,
+    day: u32,
+    day_start_utc_ms: i64,
+    day_duration_s: i64,
+    alt_min_deg: f64,
+    alt_max_deg: f64,
+    step_s: i64,
+) -> (DayEphemerisSummary, Vec<TrackSample>) {
+    let step_s = step_s.max(30);
+    let duration_s = day_duration_s.max(step_s);
+    let alt_min_rad = alt_min_deg.to_radians();
+    let alt_max_rad = alt_max_deg.to_radians();
+
+    let mut track = Vec::new();
+    let mut rise_t_rel_s: Option<f32> = None;
+    let mut set_t_rel_s: Option<f32> = None;
+
+    let mut prev_t: Option<i64> = None;
+    let mut prev_alt: Option<f64> = None;
+
+    let mut t_s = 0_i64;
+    loop {
+        let clamped_t = t_s.min(duration_s);
+        let state = provider.body_state(body, day_start_utc_ms + clamped_t * 1_000, obs);
+        let alt = state.alt_refracted_rad;
+
+        if let (Some(pt), Some(pa)) = (prev_t, prev_alt) {
+            if pa < 0.0 && alt >= 0.0 && rise_t_rel_s.is_none() {
+                let frac = (-pa) / (alt - pa).max(1e-9);
+                rise_t_rel_s = Some((pt as f64 + frac * (clamped_t - pt) as f64) as f32);
+            } else if pa >= 0.0 && alt < 0.0 && set_t_rel_s.is_none() {
+                let frac = pa / (pa - alt).max(1e-9);
+                set_t_rel_s = Some((pt as f64 + frac * (clamped_t - pt) as f64) as f32);
+            }
+        }
+
+        if alt >= alt_min_rad && alt <= alt_max_rad {
+            track.push(TrackSample {
+                t_rel_s: clamped_t as f32,
+                az_rad: state.azimuth_rad as f32,
+                alt_rad: alt as f32,
+                semi_diam_rad: state.semi_diam_rad as f32,
+            });
+        }
+
+        prev_t = Some(clamped_t);
+        prev_alt = Some(alt);
+        if clamped_t >= duration_s {
+            break;
+        }
+        t_s += step_s;
+    }
+
+    let mid_ms = day_start_utc_ms + (duration_s * 500);
+    let moon_phase = moon_phase_at(mid_ms, obs);
+    let f0 = lunar_phase_fraction_at(day_start_utc_ms);
+    let f1 = lunar_phase_fraction_at(day_start_utc_ms + duration_s * 1_000);
+    let major_phase = detect_major_phase_crossing(f0, f1).map(str::to_string);
+    let horizon_windows = extract_horizon_windows(&track, step_s as f32);
+    let horizon_sample_count = track.len() as u32;
+
+    let summary = DayEphemerisSummary {
+        day,
+        day_start_utc_ms,
+        moon_phase,
+        major_phase,
+        rise_t_rel_s,
+        set_t_rel_s,
+        horizon_windows,
+        horizon_sample_count,
+    };
+    (summary, track)
+}
+
+/// Find the UTC Unix millisecond timestamp of the next lunar phase crossing matching
+/// `target_fraction` (`0.0` = New, `0.25` = First Quarter, `0.5` = Full, `0.75` = Last Quarter)
+/// strictly after `from_utc_unix_ms`, refined to `< 60 s` accuracy.
+pub fn find_next_major_moon_phase_utc_ms(from_utc_unix_ms: i64, target_fraction: f64) -> i64 {
+    let target = target_fraction.rem_euclid(1.0);
+    let step_ms = 6 * 3_600 * 1_000_i64;
+    let max_steps = 160_i64; // 40 days comfortably covers any synodic month.
+
+    let mut t0 = from_utc_unix_ms + 60_000;
+    let mut f0 = lunar_phase_fraction_at(t0);
+
+    for _ in 0..max_steps {
+        let t1 = t0 + step_ms;
+        let f1 = lunar_phase_fraction_at(t1);
+        let end = if f1 < f0 { f1 + 1.0 } else { f1 };
+        let tgt = if target < f0 { target + 1.0 } else { target };
+
+        if f0 <= tgt && tgt < end {
+            // Bisect inside [t0, t1] to < 60 s precision.
+            let mut lo = t0;
+            let mut hi = t1;
+            for _ in 0..16 {
+                let mid = lo + (hi - lo) / 2;
+                let fm = lunar_phase_fraction_at(mid);
+                let signed_diff = ((fm - target + 0.5).rem_euclid(1.0)) - 0.5;
+                if signed_diff < 0.0 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            return lo + (hi - lo) / 2;
+        }
+        t0 = t1;
+        f0 = f1;
+    }
+
+    from_utc_unix_ms
+}
+
 /// Sample a single UTC day (`day_start_utc_ms` .. `+24h`) filtered to a celestial
 /// apparent altitude band `[alt_min_deg, alt_max_deg]`, sorted by elapsed time.
 pub fn sample_horizon_track<E: EphemerisProvider>(
@@ -282,4 +533,60 @@ pub fn sample_horizon_track<E: EphemerisProvider>(
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PRAGUE: ObserverGeo = ObserverGeo {
+        lat_deg: 50.0755,
+        lon_deg: 14.4378,
+        elev_ellipsoidal_m: 260.0,
+    };
+
+    #[test]
+    fn finds_dec_2026_full_and_new_moon_within_10_minutes() {
+        // Known 2026-12-09 ~00:52 UTC New Moon
+        let start_dec = 1_796_083_200_000_i64; // 2026-12-01T00:00:00Z
+        let new_ms = find_next_major_moon_phase_utc_ms(start_dec, 0.0);
+        let expected_new = 1_796_777_520_000_i64; // 2026-12-09T00:52:00Z
+        assert!(
+            (new_ms - expected_new).abs() < 15 * 60 * 1_000,
+            "new moon mismatch: got {new_ms}, expected ~{expected_new} (diff min={})",
+            (new_ms - expected_new) / 60_000
+        );
+
+        // Known 2026-12-24 ~01:28 UTC Full Moon
+        let full_ms = find_next_major_moon_phase_utc_ms(start_dec, 0.5);
+        let expected_full = 1_798_075_680_000_i64; // 2026-12-24T01:28:00Z
+        assert!(
+            (full_ms - expected_full).abs() < 15 * 60 * 1_000,
+            "full moon mismatch: got {full_ms}, expected ~{expected_full} (diff min={})",
+            (full_ms - expected_full) / 60_000
+        );
+
+        let info = moon_phase_at(full_ms, &PRAGUE);
+        assert!(info.illumination > 0.99, "full moon illumination={}", info.illumination);
+    }
+
+    #[test]
+    fn extracts_horizon_rise_and_set_windows_for_prague_moon() {
+        // 2026-12-23T00:00:00Z
+        let day_ms = 1_797_984_000_000_i64;
+        let (summary, track) = day_ephemeris_summary(
+            &SolarEphemerisProvider::new(),
+            CelestialBody::Moon,
+            &PRAGUE,
+            23,
+            day_ms,
+            86_400,
+            0.0,
+            5.0,
+            180,
+        );
+        assert!(!track.is_empty());
+        assert!(!summary.horizon_windows.is_empty());
+        assert!(summary.rise_t_rel_s.is_some() || summary.set_t_rel_s.is_some());
+    }
 }

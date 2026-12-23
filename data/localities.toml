@@ -1,6 +1,7 @@
-# Lunaria MVP Localities Catalog
+# Lunaria Czech Localities Catalog (8 Curated Photography Localities)
 # All origins use WGS84/ETRS89 geodetic coordinates; elevations are EVRS/Bpv normal heights (m).
 # Geoid undulations (N0) are per-locality CR-2005 constants (m) used strictly for WGS84 ellipsoidal conversion.
+# Phase 5 compact grid: 10 m inner DEM + u8 peak canopy + 100 m outer horizon ring (-88% pack size).
 # Landmark proxy primitives are oriented in local ENU meters relative to the landmark anchor (yaw_deg clockwise from North).
 
 [[localities]]
@@ -13,15 +14,16 @@ origin_lon_deg = 16.6619
 origin_elev_m = 428.0
 geoid_undulation_m = 44.5
 inner_size_m = 12000.0
-inner_cell_m = 5.0
+inner_cell_m = 10.0
 outer_radius_m = 45000.0
-outer_cell_m = 50.0
+outer_cell_m = 100.0
 max_canopy_cap_m = 120.0
 description = "Limestone ridge geometry, Nové Mlýny water masking, distant Chřiby and White Carpathians horizon."
 
 [[localities.landmarks]]
 id = "devicky"
 name = "Hrad Děvičky"
+category = "castle"
 lat_deg = 48.8758
 lon_deg = 16.6619
 base_elev_m = 420.0
@@ -37,6 +39,7 @@ primitives = [
 [[localities.landmarks]]
 id = "devin"
 name = "Děvín Summit"
+category = "peak"
 lat_deg = 48.8694
 lon_deg = 16.6500
 base_elev_m = 549.0
@@ -58,15 +61,16 @@ origin_lon_deg = 14.4194
 origin_elev_m = 225.0
 geoid_undulation_m = 45.8
 inner_size_m = 12000.0
-inner_cell_m = 5.0
+inner_cell_m = 10.0
 outer_radius_m = 40000.0
-outer_cell_m = 50.0
+outer_cell_m = 100.0
 max_canopy_cap_m = 220.0
 description = "Urban skyline and building DMP OK obstruction, Vltava river water masking, twin basilica spires."
 
 [[localities.landmarks]]
 id = "vysehrad"
 name = "Vyšehrad Basilica"
+category = "cathedral"
 lat_deg = 50.0642
 lon_deg = 14.4194
 base_elev_m = 225.0
@@ -85,6 +89,7 @@ primitives = [
 [[localities.landmarks]]
 id = "hradcany"
 name = "St. Vitus Cathedral"
+category = "cathedral"
 lat_deg = 50.0909
 lon_deg = 14.4005
 base_elev_m = 260.0
@@ -109,15 +114,16 @@ origin_lon_deg = 15.2311
 origin_elev_m = 488.0
 geoid_undulation_m = 45.2
 inner_size_m = 12000.0
-inner_cell_m = 5.0
+inner_cell_m = 10.0
 outer_radius_m = 50000.0
-outer_cell_m = 50.0
+outer_cell_m = 100.0
 max_canopy_cap_m = 120.0
 description = "Iconic twin volcanic spires (Panna and Baba) with Ještěd and Krkonoše far-horizon validation."
 
 [[localities.landmarks]]
 id = "trosky"
 name = "Hrad Trosky"
+category = "castle"
 lat_deg = 50.5167
 lon_deg = 15.2311
 base_elev_m = 458.0
@@ -125,11 +131,8 @@ top_elev_m = 514.0
 default_min_dist_m = 1200.0
 default_max_dist_m = 5800.0
 primitives = [
-  # Connecting saddle wall along WSW-ENE volcanic dyke
   { kind = "wall", e_m = 0.0, n_m = 0.0, base_z_offset_m = 0.0, width_m = 72.0, depth_m = 18.0, height_m = 18.0, yaw_deg = 78.0 },
-  # Panna (east higher tower)
   { kind = "box", e_m = 34.0, n_m = 7.0, base_z_offset_m = 0.0, width_m = 14.0, depth_m = 18.0, height_m = 56.0, yaw_deg = 78.0 },
-  # Baba (west broader tower)
   { kind = "box", e_m = -32.0, n_m = -6.0, base_z_offset_m = 0.0, width_m = 20.0, depth_m = 16.0, height_m = 47.0, yaw_deg = 78.0 },
 ]
 
@@ -143,15 +146,16 @@ origin_lon_deg = 15.2306
 origin_elev_m = 615.0
 geoid_undulation_m = 46.1
 inner_size_m = 10000.0
-inner_cell_m = 5.0
+inner_cell_m = 10.0
 outer_radius_m = 40000.0
-outer_cell_m = 50.0
+outer_cell_m = 100.0
 max_canopy_cap_m = 120.0
 description = "Dense South Bohemian forest canopy — primary stress test for DMP OK obstruction and trail masking."
 
 [[localities.landmarks]]
 id = "landstejn"
 name = "Hrad Landštejn"
+category = "castle"
 lat_deg = 49.0239
 lon_deg = 15.2306
 base_elev_m = 602.0
@@ -162,4 +166,164 @@ primitives = [
   { kind = "wall", e_m = 0.0, n_m = 0.0, base_z_offset_m = 0.0, width_m = 48.0, depth_m = 24.0, height_m = 14.0, yaw_deg = 15.0 },
   { kind = "box", e_m = -16.0, n_m = -4.0, base_z_offset_m = 0.0, width_m = 11.0, depth_m = 11.0, height_m = 38.0, yaw_deg = 15.0 },
   { kind = "box", e_m = 15.0, n_m = 6.0, base_z_offset_m = 0.0, width_m = 13.0, depth_m = 13.0, height_m = 29.0, yaw_deg = 15.0 },
+]
+
+[[localities]]
+slug = "jested"
+name = "Ještěd (Liberec)"
+region = "Liberec"
+phase = 5
+origin_lat_deg = 50.7327
+origin_lon_deg = 14.9847
+origin_elev_m = 1012.0
+geoid_undulation_m = 45.4
+inner_size_m = 12000.0
+inner_cell_m = 10.0
+outer_radius_m = 45000.0
+outer_cell_m = 100.0
+max_canopy_cap_m = 140.0
+description = "Iconic 94 m hyperboloid transmitter tower perched on the 1,012 m Ještěd ridge overlooking Liberec."
+
+[[localities.landmarks]]
+id = "jested"
+name = "Ještěd Tower"
+category = "tower"
+lat_deg = 50.7327
+lon_deg = 14.9847
+base_elev_m = 1012.0
+top_elev_m = 1106.0
+default_min_dist_m = 1200.0
+default_max_dist_m = 5800.0
+primitives = [
+  { kind = "cylinder", e_m = 0.0, n_m = 0.0, base_z_offset_m = 0.0, width_m = 33.0, depth_m = 33.0, height_m = 16.0, yaw_deg = 0.0 },
+  { kind = "cone", e_m = 0.0, n_m = 0.0, base_z_offset_m = 16.0, width_m = 31.0, depth_m = 31.0, height_m = 52.0, yaw_deg = 0.0 },
+  { kind = "cylinder", e_m = 0.0, n_m = 0.0, base_z_offset_m = 60.0, width_m = 3.5, depth_m = 3.5, height_m = 34.0, yaw_deg = 0.0 },
+]
+
+[[localities]]
+slug = "karlstejn"
+name = "Hrad Karlštejn"
+region = "Central Bohemia"
+phase = 5
+origin_lat_deg = 49.9395
+origin_lon_deg = 14.1881
+origin_elev_m = 316.0
+geoid_undulation_m = 46.0
+inner_size_m = 12000.0
+inner_cell_m = 10.0
+outer_radius_m = 40000.0
+outer_cell_m = 100.0
+max_canopy_cap_m = 120.0
+description = "Gothic royal castle rising above the Berounka valley and Český kras limestone ridges."
+
+[[localities.landmarks]]
+id = "karlstejn"
+name = "Hrad Karlštejn"
+category = "castle"
+lat_deg = 49.9395
+lon_deg = 14.1881
+base_elev_m = 290.0
+top_elev_m = 350.0
+default_min_dist_m = 800.0
+default_max_dist_m = 4800.0
+primitives = [
+  { kind = "wall", e_m = 0.0, n_m = 0.0, base_z_offset_m = 0.0, width_m = 85.0, depth_m = 26.0, height_m = 22.0, yaw_deg = 62.0 },
+  { kind = "box", e_m = -22.0, n_m = -10.0, base_z_offset_m = 10.0, width_m = 18.0, depth_m = 18.0, height_m = 38.0, yaw_deg = 62.0 },
+  { kind = "box", e_m = 16.0, n_m = 8.0, base_z_offset_m = 18.0, width_m = 22.0, depth_m = 16.0, height_m = 42.0, yaw_deg = 62.0 },
+  { kind = "cone", e_m = 16.0, n_m = 8.0, base_z_offset_m = 60.0, width_m = 20.0, depth_m = 20.0, height_m = 14.0, yaw_deg = 0.0 },
+]
+
+[[localities]]
+slug = "bezdez"
+name = "Hrad Bezděz"
+region = "Máchův kraj"
+phase = 5
+origin_lat_deg = 50.5390
+origin_lon_deg = 14.7200
+origin_elev_m = 606.0
+geoid_undulation_m = 45.3
+inner_size_m = 12000.0
+inner_cell_m = 10.0
+outer_radius_m = 45000.0
+outer_cell_m = 100.0
+max_canopy_cap_m = 120.0
+description = "Dramatic phonolite twin cones (Velký and Malý Bezděz) with wide 360° open Bohemian basin views."
+
+[[localities.landmarks]]
+id = "bezdez"
+name = "Hrad Bezděz"
+category = "castle"
+lat_deg = 50.5390
+lon_deg = 14.7200
+base_elev_m = 595.0
+top_elev_m = 640.0
+default_min_dist_m = 1100.0
+default_max_dist_m = 5600.0
+primitives = [
+  { kind = "wall", e_m = 0.0, n_m = 0.0, base_z_offset_m = 0.0, width_m = 74.0, depth_m = 20.0, height_m = 16.0, yaw_deg = 42.0 },
+  { kind = "cylinder", e_m = -20.0, n_m = -16.0, base_z_offset_m = 0.0, width_m = 11.0, depth_m = 11.0, height_m = 45.0, yaw_deg = 0.0 },
+  { kind = "box", e_m = 24.0, n_m = 18.0, base_z_offset_m = 0.0, width_m = 18.0, depth_m = 12.0, height_m = 24.0, yaw_deg = 42.0 },
+]
+
+[[localities.landmarks]]
+id = "maly_bezdez"
+name = "Malý Bezděz"
+category = "rock"
+lat_deg = 50.53994
+lon_deg = 14.71370
+base_elev_m = 545.0
+top_elev_m = 577.0
+default_min_dist_m = 1000.0
+default_max_dist_m = 5000.0
+primitives = [
+  { kind = "cone", e_m = 0.0, n_m = 0.0, base_z_offset_m = 0.0, width_m = 55.0, depth_m = 55.0, height_m = 32.0, yaw_deg = 0.0 },
+]
+
+[[localities]]
+slug = "brno"
+name = "Brno (Špilberk & Petrov)"
+region = "South Moravia"
+phase = 5
+origin_lat_deg = 49.1945
+origin_lon_deg = 16.6030
+origin_elev_m = 260.0
+geoid_undulation_m = 44.8
+inner_size_m = 12000.0
+inner_cell_m = 10.0
+outer_radius_m = 40000.0
+outer_cell_m = 100.0
+max_canopy_cap_m = 180.0
+description = "Twin Gothic spires of St. Peter and Paul Cathedral paired with Špilberk Castle above Brno."
+
+[[localities.landmarks]]
+id = "petrov"
+name = "Petrov Cathedral"
+category = "cathedral"
+lat_deg = 49.1912
+lon_deg = 16.6074
+base_elev_m = 238.0
+top_elev_m = 322.0
+default_min_dist_m = 800.0
+default_max_dist_m = 5000.0
+primitives = [
+  { kind = "box", e_m = 0.0, n_m = 0.0, base_z_offset_m = 0.0, width_m = 28.0, depth_m = 66.0, height_m = 28.0, yaw_deg = 85.0 },
+  { kind = "box", e_m = -22.0, n_m = 9.0, base_z_offset_m = 0.0, width_m = 9.0, depth_m = 9.0, height_m = 48.0, yaw_deg = 85.0 },
+  { kind = "cone", e_m = -22.0, n_m = 9.0, base_z_offset_m = 48.0, width_m = 8.5, depth_m = 8.5, height_m = 36.0, yaw_deg = 0.0 },
+  { kind = "box", e_m = -23.0, n_m = -9.0, base_z_offset_m = 0.0, width_m = 9.0, depth_m = 9.0, height_m = 48.0, yaw_deg = 85.0 },
+  { kind = "cone", e_m = -23.0, n_m = -9.0, base_z_offset_m = 48.0, width_m = 8.5, depth_m = 8.5, height_m = 36.0, yaw_deg = 0.0 },
+]
+
+[[localities.landmarks]]
+id = "spilberk"
+name = "Špilberk Castle"
+category = "castle"
+lat_deg = 49.1945
+lon_deg = 16.5993
+base_elev_m = 282.0
+top_elev_m = 315.0
+default_min_dist_m = 900.0
+default_max_dist_m = 5200.0
+primitives = [
+  { kind = "wall", e_m = 0.0, n_m = 0.0, base_z_offset_m = 0.0, width_m = 110.0, depth_m = 58.0, height_m = 18.0, yaw_deg = 70.0 },
+  { kind = "box", e_m = 0.0, n_m = 0.0, base_z_offset_m = 18.0, width_m = 14.0, depth_m = 14.0, height_m = 15.0, yaw_deg = 70.0 },
 ]

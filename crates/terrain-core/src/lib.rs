@@ -14,8 +14,9 @@ pub use horizon::{
     upper_bound_slope, HorizonConfig, HorizonProfile,
 };
 pub use inverse::{
-    angular_diff_rad, solve_inverse_grid, solve_reverse_ray_1d, CandidateSpot, InverseGridResult,
-    InverseParams,
+    angular_diff_rad, snap_camera_to_walkable_trail, solve_inverse_grid, solve_reverse_ray_1d,
+    summarize_day_alignment, CandidateSpot, DayAlignmentSummary, InverseGridResult, InverseParams,
+    MagneticSnapResult,
 };
 pub use lpk::{
     compression, section_kind, GridHeader, InnerTerrain, LocalityPack, LpkError, LpkHeader,
@@ -44,6 +45,8 @@ pub mod walk_mask {
     pub const ROAD_PATH: u8 = 0x08;
     pub const FOREST_DENSE: u8 = 0x10;
     pub const RESTRICTED: u8 = 0x20;
+    /// Dedicated bit for marked KČT Czech tourist trails (`ZABAGED®` layer 150).
+    pub const TOURIST_TRAIL: u8 = 0x40;
 
     /// Hard-excluded surfaces in default Inverse Mode scoring.
     pub const HARD_EXCLUDE_MASK: u8 = WATER | BUILDING | HIGHWAY_RAIL | RESTRICTED;
@@ -75,11 +78,26 @@ pub struct LocalityConfig {
     pub landmarks: Vec<LandmarkConfig>,
 }
 
+/// Semantic category for distinct landmark icons and labels on the map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LandmarkCategory {
+    #[default]
+    Castle,
+    Peak,
+    Rock,
+    Tower,
+    Cathedral,
+    Custom,
+}
+
 /// Target landmark preset with default telephoto framing bounds and 3D proxy geometry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LandmarkConfig {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub category: LandmarkCategory,
     pub lat_deg: f64,
     pub lon_deg: f64,
     pub base_elev_m: f64,
@@ -136,7 +154,10 @@ mod tests {
         let raw = include_str!("../../../data/localities.toml");
         let catalog: LocalityCatalog = toml::from_str(raw).expect("valid localities.toml");
         let slugs: Vec<&str> = catalog.localities.iter().map(|l| l.slug.as_str()).collect();
-        assert_eq!(slugs, vec!["palava", "prague", "trosky", "landstejn"]);
+        assert_eq!(
+            slugs,
+            vec!["palava", "prague", "trosky", "landstejn", "jested", "karlstejn", "bezdez", "brno"]
+        );
         for loc in &catalog.localities {
             assert!(!loc.landmarks.is_empty(), "{} needs landmarks", loc.slug);
             for lm in &loc.landmarks {

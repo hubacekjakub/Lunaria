@@ -419,6 +419,167 @@ fn compute_spot_score(
     score.clamp(0.0, 1.0)
 }
 
+/// Summary of terrain- and walkability-aware alignment quality for one calendar day.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DayAlignmentSummary {
+    pub day: u32,
+    /// Best alignment score in `[0.0, 1.0]` (`0.0` if blocked or no clear spot).
+    pub best_score: f32,
+    /// Optimal elapsed timestamp `t_rel_s` from `day_start_utc_ms` (`-1.0` if none).
+    pub best_t_rel_s: f32,
+    /// Distance (meters) from best spot to target landmark (`0.0` if none).
+    pub best_dist_m: f32,
+    /// Number of horizon track samples with at least one viable (`>= 0.50`) spot.
+    pub viable_samples: u32,
+    /// Whether the best spot sits on a `ZABAGED®` trail/road (`ROAD_PATH` or `TOURIST_TRAIL`).
+    pub on_trail: bool,
+}
+
+/// Fast terrain-aware daily alignment summary using 1D reverse rays across `track`.
+pub fn summarize_day_alignment(
+    pack: &LocalityPack,
+    params: &InverseParams,
+    track: &[TrackSample],
+    day: u32,
+) -> DayAlignmentSummary {
+    let mut best_score = 0.0f32;
+    let mut best_t_rel_s = -1.0f32;
+    let mut best_dist_m = 0.0f32;
+    let mut viable_samples = 0u32;
+    let mut on_trail = false;
+
+    for s in track {
+        let spots = solve_reverse_ray_1d(pack, params, s.az_rad, s.alt_rad, s.t_rel_s);
+        if let Some(top) = spots.first() {
+            if top.score >= 0.50 {
+                viable_samples += 1;
+            }
+            if top.score > best_score {
+                best_score = top.score;
+                best_t_rel_s = top.t_rel_s;
+                best_dist_m = top.dist_m;
+                on_trail = (top.walk_mask & (walk_mask::ROAD_PATH | walk_mask::TOURIST_TRAIL)) != 0;
+            }
+        }
+    }
+
+    DayAlignmentSummary {
+        day,
+        best_score,
+        best_t_rel_s,
+        best_dist_m,
+        viable_samples,
+        on_trail,
+    }
+}
+
+/// Result of magnetic camera snapping onto nearby KČT tourist trails or footpaths/roads.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MagneticSnapResult {
+    pub snapped: bool,
+    /// `"tourist_trail"`, `"path"`, or `"none"`.
+    pub kind: String,
+    pub e_m: f32,
+    pub n_m: f32,
+    pub ground_z_m: f32,
+    pub dist_m: f32,
+    pub walk_mask: u8,
+}
+
+/// Search outward from `(e_m, n_m)` up to `max_radius_m` for the nearest walkable KČT tourist trail
+/// (`TOURIST_TRAIL`) or footpath/road (`ROAD_PATH`), ignoring hard-excluded surfaces.
+pub fn snap_camera_to_walkable_trail(
+    pack: &LocalityPack,
+    e_m: f32,
+    n_m: f32,
+    max_radius_m: f32,
+) -> MagneticSnapResult {
+    let hdr = &pack.inner.header;
+    let cell = hdr.cell_size_m.max(1.0);
+    let max_cells = (max_radius_m / cell).ceil() as isize;
+    let c0 = ((e_m - hdr.origin_e_m) / cell).floor() as isize;
+    let r0 = ((n_m - hdr.origin_n_m) / cell).floor() as isize;
+    let w = hdr.width as isize;
+    let h = hdr.height as isize;
+    let max_r2 = max_radius_m * max_radius_m;
+
+    let mut best_tourist: Option<(f32, f32, f32, u8)> = None;
+    let mut best_path: Option<(f32, f32, f32, u8)> = None;
+
+    for dr in -max_cells..=max_cells {
+        let r = r0 + dr;
+        if r < 0 || r >= h {
+            continue;
+        }
+        let n = hdr.row_to_n(r as usize);
+        let dn = n - n_m;
+        if dn * dn > max_r2 {
+            continue;
+        }
+        let row_off = (r as usize) * (w as usize);
+        for dc in -max_cells..=max_cells {
+            let c = c0 + dc;
+            if c < 0 || c >= w {
+                continue;
+            }
+            let mask = pack.inner.walk_mask[row_off + c as usize];
+            if (mask & walk_mask::HARD_EXCLUDE_MASK) != 0 {
+                continue;
+            }
+            let is_tourist = (mask & walk_mask::TOURIST_TRAIL) != 0;
+            let is_path = (mask & walk_mask::ROAD_PATH) != 0;
+            if !is_tourist && !is_path {
+                continue;
+            }
+            let e = hdr.col_to_e(c as usize);
+            let de = e - e_m;
+            let d2 = de * de + dn * dn;
+            if d2 > max_r2 {
+                continue;
+            }
+            if is_tourist {
+                if best_tourist.map_or(true, |b| d2 < b.0) {
+                    best_tourist = Some((d2, e, n, mask));
+                }
+            } else if best_path.map_or(true, |b| d2 < b.0) {
+                best_path = Some((d2, e, n, mask));
+            }
+        }
+    }
+
+    // Prefer marked KČT tourist trail when within radius or close to an ordinary path.
+    let pick = match (best_tourist, best_path) {
+        (Some(t), Some(p)) if t.0.sqrt() <= p.0.sqrt() + 45.0 => Some(("tourist_trail", t)),
+        (Some(t), None) => Some(("tourist_trail", t)),
+        (_, Some(p)) => Some(("path", p)),
+        (None, None) => None,
+    };
+
+    if let Some((kind, (d2, e, n, mask))) = pick {
+        let gz = pack.inner.sample_ground_z(e, n).unwrap_or(0.0);
+        return MagneticSnapResult {
+            snapped: true,
+            kind: kind.to_string(),
+            e_m: e,
+            n_m: n,
+            ground_z_m: gz,
+            dist_m: d2.sqrt(),
+            walk_mask: mask,
+        };
+    }
+
+    let gz = pack.inner.sample_ground_z(e_m, n_m).unwrap_or(0.0);
+    MagneticSnapResult {
+        snapped: false,
+        kind: "none".to_string(),
+        e_m,
+        n_m,
+        ground_z_m: gz,
+        dist_m: 0.0,
+        walk_mask: pack.inner.walk_mask_at(e_m, n_m),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -493,5 +654,23 @@ mod tests {
         );
         assert!(score_road > score_bare);
         assert!(score_forest < score_bare);
+    }
+
+    #[test]
+    fn snap_camera_prefers_tourist_trail_over_generic_path() {
+        let mut pack = build_ridge_and_pillar();
+        let hdr = pack.inner.header;
+        let w = hdr.width as usize;
+        // Put a generic ROAD_PATH cell 10 m East of (0, 0) and TOURIST_TRAIL 30 m East.
+        let r = ((0.0 - hdr.origin_n_m) / hdr.cell_size_m).floor() as usize;
+        let c_path = ((10.0 - hdr.origin_e_m) / hdr.cell_size_m).floor() as usize;
+        let c_tourist = ((30.0 - hdr.origin_e_m) / hdr.cell_size_m).floor() as usize;
+        pack.inner.walk_mask[r * w + c_path] = walk_mask::ROAD_PATH;
+        pack.inner.walk_mask[r * w + c_tourist] = walk_mask::ROAD_PATH | walk_mask::TOURIST_TRAIL;
+
+        let snapped = snap_camera_to_walkable_trail(&pack, 0.0, 0.0, 80.0);
+        assert!(snapped.snapped);
+        assert_eq!(snapped.kind, "tourist_trail");
+        assert!((snapped.e_m - 32.5).abs() < 5.0);
     }
 }

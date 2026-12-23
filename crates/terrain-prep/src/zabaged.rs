@@ -20,7 +20,7 @@ const LAYERS: &[LayerSpec] = &[
     LayerSpec { id: 93, mask_bit: walk_mask::WATER, is_polygon: false, line_radius_cells: 1 },
     LayerSpec { id: 99, mask_bit: walk_mask::BUILDING, is_polygon: true, line_radius_cells: 0 },
     LayerSpec { id: 75, mask_bit: walk_mask::HIGHWAY_RAIL, is_polygon: false, line_radius_cells: 2 },
-    LayerSpec { id: 150, mask_bit: walk_mask::ROAD_PATH, is_polygon: false, line_radius_cells: 1 },
+    LayerSpec { id: 150, mask_bit: walk_mask::ROAD_PATH | walk_mask::TOURIST_TRAIL, is_polygon: false, line_radius_cells: 1 },
     LayerSpec { id: 82, mask_bit: walk_mask::ROAD_PATH, is_polygon: false, line_radius_cells: 1 },
     LayerSpec { id: 83, mask_bit: walk_mask::ROAD_PATH, is_polygon: false, line_radius_cells: 1 },
     LayerSpec { id: 84, mask_bit: walk_mask::ROAD_PATH, is_polygon: false, line_radius_cells: 1 },

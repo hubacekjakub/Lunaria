@@ -10,7 +10,9 @@ pub use coords::{
     EnuPoint, GeoPoint, DEFAULT_REFRACTION_K, EARTH_RADIUS_MEAN_M,
 };
 pub use ephemeris::{
-    sample_horizon_track, CelestialBody, EphemerisProvider, ObserverGeo, SolarEphemerisProvider,
-    TopocentricState, TrackSample,
+    day_ephemeris_summary, extract_horizon_windows, find_next_major_moon_phase_utc_ms,
+    moon_phase_at, sample_horizon_track, CelestialBody, DayEphemerisSummary, EphemerisProvider,
+    HorizonWindow, MoonPhaseInfo, ObserverGeo, SolarEphemerisProvider, TopocentricState,
+    TrackSample,
 };
 pub use weather::{ClearSkyWeatherProvider, WeatherCondition, WeatherProvider};

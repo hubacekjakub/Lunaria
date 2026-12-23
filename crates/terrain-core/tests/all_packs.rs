@@ -46,6 +46,36 @@ const EXPECTED_PACKS: &[ExpectedPack] = &[
         ],
         min_water_cells: 50,
     },
+    ExpectedPack {
+        slug: "jested",
+        landmarks: &[
+            ExpectedLandmark { id: "jested", min_ground_m: 980.0, max_ground_m: 1030.0 },
+        ],
+        min_water_cells: 10,
+    },
+    ExpectedPack {
+        slug: "karlstejn",
+        landmarks: &[
+            ExpectedLandmark { id: "karlstejn", min_ground_m: 260.0, max_ground_m: 345.0 },
+        ],
+        min_water_cells: 100,
+    },
+    ExpectedPack {
+        slug: "bezdez",
+        landmarks: &[
+            ExpectedLandmark { id: "bezdez", min_ground_m: 560.0, max_ground_m: 625.0 },
+            ExpectedLandmark { id: "maly_bezdez", min_ground_m: 515.0, max_ground_m: 590.0 },
+        ],
+        min_water_cells: 20,
+    },
+    ExpectedPack {
+        slug: "brno",
+        landmarks: &[
+            ExpectedLandmark { id: "petrov", min_ground_m: 215.0, max_ground_m: 265.0 },
+            ExpectedLandmark { id: "spilberk", min_ground_m: 255.0, max_ground_m: 305.0 },
+        ],
+        min_water_cells: 50,
+    },
 ];
 
 #[test]

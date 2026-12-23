@@ -3,13 +3,15 @@
 //! for the offscreen WebGPU WGSL compute runner.
 
 use astro_core::{
-    azimuth_rad, sample_horizon_track, CelestialBody, EnuPoint, EphemerisProvider, GeoPoint,
-    ObserverGeo, SolarEphemerisProvider, TrackSample,
+    azimuth_rad, day_ephemeris_summary, find_next_major_moon_phase_utc_ms, sample_horizon_track,
+    CelestialBody, EnuPoint, EphemerisProvider, GeoPoint, ObserverGeo, SolarEphemerisProvider,
+    TrackSample,
 };
 use serde::Serialize;
 use terrain_core::{
-    compute_horizon_pyramid, sky_clearance_rad_pyramid, solve_inverse_grid, walk_mask,
-    HorizonConfig, InverseParams, LocalityPack, MaxMipPyramid,
+    compute_horizon_pyramid, sky_clearance_rad_pyramid, snap_camera_to_walkable_trail,
+    solve_inverse_grid, summarize_day_alignment, walk_mask, HorizonConfig, InverseParams,
+    LocalityPack, MaxMipPyramid,
 };
 use wasm_bindgen::prelude::*;
 
@@ -17,6 +19,12 @@ use wasm_bindgen::prelude::*;
 #[wasm_bindgen]
 pub fn lunaria_core_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
+}
+
+/// Find the UTC Unix ms timestamp of the next Full Moon strictly after `from_utc_ms`.
+#[wasm_bindgen]
+pub fn next_full_moon_utc_ms(from_utc_ms: f64) -> f64 {
+    find_next_major_moon_phase_utc_ms(from_utc_ms as i64, 0.5) as f64
 }
 
 /// Compute topocentric Sun/Moon state as JSON for quick browser/parity verification.
@@ -356,6 +364,142 @@ impl LocalityEngine {
         };
         let st = SolarEphemerisProvider::new().body_state(b, utc_unix_ms as i64, &obs);
         to_json(&st)
+    }
+
+    /// Compute a single local day's ephemeris summary including pre-calculated horizon-proximity
+    /// windows (`[alt_min_deg, alt_max_deg]`), Moon phase, and apparent rise/set times.
+    #[allow(clippy::too_many_arguments)]
+    pub fn horizon_windows_json(
+        &self,
+        body: &str,
+        day_start_utc_ms: f64,
+        day_duration_s: f64,
+        obs_lat_deg: f64,
+        obs_lon_deg: f64,
+        obs_elev_ortho_m: f64,
+        alt_min_deg: f64,
+        alt_max_deg: f64,
+        step_s: u32,
+    ) -> Result<String, JsValue> {
+        let b = parse_body(body)?;
+        let obs = ObserverGeo {
+            lat_deg: obs_lat_deg,
+            lon_deg: obs_lon_deg,
+            elev_ellipsoidal_m: obs_elev_ortho_m + self.pack.origin.geoid_undulation_m,
+        };
+        let (summary, _track) = day_ephemeris_summary(
+            &SolarEphemerisProvider::new(),
+            b,
+            &obs,
+            1,
+            day_start_utc_ms as i64,
+            day_duration_s as i64,
+            alt_min_deg,
+            alt_max_deg,
+            step_s.max(30) as i64,
+        );
+        to_json(&summary)
+    }
+
+    /// Fast Stage-1 ephemeris sweep for an entire month (Moon phases, syzygy crossings, rise/set).
+    #[allow(clippy::too_many_arguments)]
+    pub fn month_ephemeris_json(
+        &self,
+        body: &str,
+        day_starts_utc_ms: &[f64],
+        day_durations_s: &[f64],
+        obs_lat_deg: f64,
+        obs_lon_deg: f64,
+        obs_elev_ortho_m: f64,
+        alt_min_deg: f64,
+        alt_max_deg: f64,
+    ) -> Result<String, JsValue> {
+        let b = parse_body(body)?;
+        let obs = ObserverGeo {
+            lat_deg: obs_lat_deg,
+            lon_deg: obs_lon_deg,
+            elev_ellipsoidal_m: obs_elev_ortho_m + self.pack.origin.geoid_undulation_m,
+        };
+        let provider = SolarEphemerisProvider::new();
+        let n = day_starts_utc_ms.len().min(day_durations_s.len());
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let (summary, _track) = day_ephemeris_summary(
+                &provider,
+                b,
+                &obs,
+                (i + 1) as u32,
+                day_starts_utc_ms[i] as i64,
+                day_durations_s[i] as i64,
+                alt_min_deg,
+                alt_max_deg,
+                240,
+            );
+            out.push(summary);
+        }
+        to_json(&out)
+    }
+
+    /// Chunked Stage-2 terrain-aware alignment scoring for a slice of calendar days.
+    #[allow(clippy::too_many_arguments)]
+    pub fn score_days_alignment_json(
+        &self,
+        body: &str,
+        params_json: &str,
+        day_numbers: &[u32],
+        day_starts_utc_ms: &[f64],
+        day_durations_s: &[f64],
+        obs_lat_deg: f64,
+        obs_lon_deg: f64,
+        obs_elev_ortho_m: f64,
+        alt_min_deg: f64,
+        alt_max_deg: f64,
+    ) -> Result<String, JsValue> {
+        let b = parse_body(body)?;
+        let params: InverseParams =
+            serde_json::from_str(params_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let obs = ObserverGeo {
+            lat_deg: obs_lat_deg,
+            lon_deg: obs_lon_deg,
+            elev_ellipsoidal_m: obs_elev_ortho_m + self.pack.origin.geoid_undulation_m,
+        };
+        let provider = SolarEphemerisProvider::new();
+        let n = day_numbers
+            .len()
+            .min(day_starts_utc_ms.len())
+            .min(day_durations_s.len());
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let (_summary, track) = day_ephemeris_summary(
+                &provider,
+                b,
+                &obs,
+                day_numbers[i],
+                day_starts_utc_ms[i] as i64,
+                day_durations_s[i] as i64,
+                alt_min_deg,
+                alt_max_deg,
+                180,
+            );
+            out.push(summarize_day_alignment(
+                &self.pack,
+                &params,
+                &track,
+                day_numbers[i],
+            ));
+        }
+        to_json(&out)
+    }
+
+    /// Magnetic camera snap onto nearby KČT tourist trail (`0x40`) or footpath/road (`0x08`).
+    pub fn snap_camera_trail_json(
+        &self,
+        east_m: f32,
+        north_m: f32,
+        max_radius_m: f32,
+    ) -> Result<String, JsValue> {
+        let res = snap_camera_to_walkable_trail(&self.pack, east_m, north_m, max_radius_m);
+        to_json(&res)
     }
 
     /// Compute a 360° horizon profile from local ENU `(obs_e, obs_n)`.
