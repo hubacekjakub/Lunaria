@@ -6,19 +6,40 @@
     CandidateSpot,
     CelestialBody,
     ComputeBackend,
+    DayEphemerisSummary,
     HorizonProfile,
     InverseParams,
     LandmarkConfig,
+    PlacementMode,
     TargetPatchData,
     TopocentricState,
     TrackSample,
+    TrailsGeoJson,
     ViewfinderTerrainData,
   } from './lib/compute/types';
   import { CUZK_ATTRIBUTION, type BasemapKind } from './lib/map/cuzk-styles';
   import MapView from './lib/map/MapView.svelte';
+  import CalendarDrawer from './lib/ui/CalendarDrawer.svelte';
   import ControlRail from './lib/ui/ControlRail.svelte';
   import TimeScrubber from './lib/ui/TimeScrubber.svelte';
+  import { czechDayBoundsUtc, parseDateStr, todayCzechDateStr } from './lib/time/czech-time';
   import CameraPip from './lib/viewfinder/CameraPip.svelte';
+
+  const VALID_SLUGS = new Set([
+    'palava',
+    'prague',
+    'trosky',
+    'landstejn',
+    'jested',
+    'karlstejn',
+    'bezdez',
+    'brno',
+  ]);
+
+  const urlParams = new URLSearchParams(typeof window !== 'undefined' ? window.location.search : '');
+  const initSlugParam = urlParams.get('locality');
+  const initDateParam = urlParams.get('date');
+  const initBodyParam = urlParams.get('body');
 
   const engine = new LunariaComputeEngine();
 
@@ -29,9 +50,13 @@
   let adapterName = $state('Initializing…');
   let computeMs = $state(0);
 
-  let selectedSlug = $state('palava');
+  let selectedSlug = $state(
+    initSlugParam && VALID_SLUGS.has(initSlugParam) ? initSlugParam : 'palava'
+  );
   let landmarks = $state<LandmarkConfig[]>([]);
   let activeLandmarkId = $state('');
+  let customTargetLonLat = $state<[number, number] | null>(null);
+  let customTargetHeightM = $state(18);
   let bounds = $state<BoundsWgs84 | null>(null);
   let hillshade = $state<{ width: number; height: number; rgba: Uint8ClampedArray } | null>(null);
   let viewfinderTerrain = $state<ViewfinderTerrainData | null>(null);
@@ -42,9 +67,13 @@
   let candidates = $state<CandidateSpot[]>([]);
   let selectedSpotIdx = $state<number | null>(null);
   let horizonProfile = $state<HorizonProfile | null>(null);
+  let trailsGeoJson = $state<TrailsGeoJson | null>(null);
+  let showTrails = $state(false);
 
-  let body = $state<CelestialBody>('moon');
-  let dateStr = $state('2026-12-23');
+  let body = $state<CelestialBody>(initBodyParam === 'sun' ? 'sun' : 'moon');
+  let dateStr = $state(
+    initDateParam && parseDateStr(initDateParam) ? initDateParam : todayCzechDateStr()
+  );
   let altMinDeg = $state(0.0);
   let altMaxDeg = $state(5.0);
   let trailsOnly = $state(false);
@@ -52,111 +81,197 @@
   let focalMm = $state(300);
   let pipExpanded = $state(false);
   let menuOpen = $state(true);
+  let calendarOpen = $state(false);
+
+  let placementMode = $state<PlacementMode>('camera');
+  let magnetismOn = $state(true);
+  let snapBanner = $state<string | null>(null);
+  let snapTether = $state<[[number, number], [number, number]] | null>(null);
+  let snapTimer: ReturnType<typeof setTimeout> | null = null;
 
   let camLonLat = $state<[number, number] | null>(null);
   let camEnu = $state<{ e: number; n: number; gz: number } | null>(null);
   let activeTrack = $state<TrackSample[]>([]);
+  let dayEphemeris = $state<DayEphemerisSummary | null>(null);
   let timeRelS = $state(0);
+  let timelineZoomed = $state(false);
   let snappedTRelS = $state<number | null>(null);
   let windowMinS = $state(0);
   let windowMaxS = $state(86400);
   let bodyState = $state<TopocentricState | null>(null);
 
+  // Monotonic counters guarantee stale async computes never overwrite fresh UI state.
+  let localitySeq = 0;
+  let inverseSeq = 0;
+  let horizonSeq = 0;
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+
   const activeLandmark = $derived(
     landmarks.find((l) => l.id === activeLandmarkId) ?? landmarks[0] ?? null
   );
 
+  const activeTargetGeo = $derived.by(() => {
+    if (customTargetLonLat) {
+      return {
+        name: 'Custom Target',
+        lat_deg: customTargetLonLat[1],
+        lon_deg: customTargetLonLat[0],
+        fallbackElev: activeLandmark?.base_elev_m ?? 300,
+        subjHeight: customTargetHeightM,
+        minDist: 400,
+        maxDist: 5500,
+      };
+    }
+    if (!activeLandmark) return null;
+    return {
+      name: activeLandmark.name,
+      lat_deg: activeLandmark.lat_deg,
+      lon_deg: activeLandmark.lon_deg,
+      fallbackElev: activeLandmark.base_elev_m,
+      subjHeight: Math.max(8, activeLandmark.top_elev_m - activeLandmark.base_elev_m),
+      minDist: activeLandmark.default_min_dist_m,
+      maxDist: activeLandmark.default_max_dist_m,
+    };
+  });
+
   const targetEnu = $derived.by(() => {
-    if (!activeLandmark || status !== 'ready') return null;
-    const tEnu = engine.wgs84ToEnu(activeLandmark.lat_deg, activeLandmark.lon_deg);
+    if (!activeTargetGeo || status !== 'ready') return null;
+    const tEnu = engine.wgs84ToEnu(activeTargetGeo.lat_deg, activeTargetGeo.lon_deg);
     const tGz = engine.sampleGroundZ(tEnu.east_m, tEnu.north_m);
-    const gz = Number.isFinite(tGz) ? tGz : activeLandmark.base_elev_m;
-    const targetZ = gz + Math.max(8, activeLandmark.top_elev_m - activeLandmark.base_elev_m) * 0.6;
+    const gz = Number.isFinite(tGz) ? tGz : activeTargetGeo.fallbackElev;
+    const targetZ = gz + activeTargetGeo.subjHeight * 0.6;
     return { e: tEnu.east_m, n: tEnu.north_m, gz, targetZ };
   });
 
-  const dayStartUtcMs = $derived.by(() => {
-    const [y, m, d] = dateStr.split('-').map(Number);
-    if (!y || !m || !d) return Date.UTC(2026, 11, 23);
-    return Date.UTC(y, m - 1, d, 0, 0, 0);
+  const dayBounds = $derived.by(() => {
+    const p = parseDateStr(dateStr) ?? parseDateStr(todayCzechDateStr())!;
+    return czechDayBoundsUtc(p.year, p.month, p.day);
   });
+  const dayStartUtcMs = $derived(dayBounds.startUtcMs);
+  const dayDurationS = $derived(dayBounds.durationS);
 
   const hFovDeg = $derived((2 * Math.atan(36 / (2 * focalMm)) * 180) / Math.PI);
 
+  const activeInverseParams = $derived.by((): InverseParams | null => {
+    if (!targetEnu || !activeTargetGeo || status !== 'ready') return null;
+    const cellM = engine.innerCellM();
+    const stride = cellM >= 9.5 ? 1 : 2;
+    return {
+      target_e_m: targetEnu.e,
+      target_n_m: targetEnu.n,
+      target_z_m: targetEnu.targetZ,
+      min_dist_m: activeTargetGeo.minDist,
+      max_dist_m: activeTargetGeo.maxDist,
+      eye_height_m: 1.7,
+      refraction_k: 0.13,
+      az_tol_rad: (0.85 * Math.PI) / 180,
+      alt_tol_rad: (0.85 * Math.PI) / 180,
+      trails_only: trailsOnly,
+      stride,
+      target_clearance_radius_m: Math.max(65.0, Math.min(85.0, activeTargetGeo.subjHeight * 1.35)),
+      sky_max_range_m: 50000.0,
+    };
+  });
+
+  const calendarCacheKey = $derived(
+    `${selectedSlug}|${customTargetLonLat ? `${customTargetLonLat[0].toFixed(4)},${customTargetLonLat[1].toFixed(4)}:${customTargetHeightM}` : activeLandmarkId}|${body}|${altMaxDeg}|${trailsOnly}`
+  );
+
   const camTelemetry = $derived.by(() => {
-    if (!camEnu || !activeLandmark || status !== 'ready') return null;
-    const tEnu = engine.wgs84ToEnu(activeLandmark.lat_deg, activeLandmark.lon_deg);
-    const de = tEnu.east_m - camEnu.e;
-    const dn = tEnu.north_m - camEnu.n;
+    if (!camEnu || !targetEnu || !activeTargetGeo || status !== 'ready') return null;
+    const de = targetEnu.e - camEnu.e;
+    const dn = targetEnu.n - camEnu.n;
     const distM = Math.hypot(de, dn);
     const azDeg = ((Math.atan2(de, dn) * 180) / Math.PI + 360) % 360;
-    const targetGz = engine.sampleGroundZ(tEnu.east_m, tEnu.north_m);
-    const targetZ =
-      (Number.isFinite(targetGz) ? targetGz : activeLandmark.base_elev_m) +
-      Math.max(8, activeLandmark.top_elev_m - activeLandmark.base_elev_m) * 0.6;
     const obsZ = camEnu.gz + 1.7;
     const dropM = -((1 - 0.13) * distM * distM) / (2 * 6371000);
-    const targetAltDeg = (Math.atan2(targetZ - obsZ + dropM, Math.max(1, distM)) * 180) / Math.PI;
-    const subjH = Math.max(12, activeLandmark.top_elev_m - activeLandmark.base_elev_m);
-    const subjAngDeg = (Math.atan(subjH / Math.max(1, distM)) * 180) / Math.PI;
+    const targetAltDeg = (Math.atan2(targetEnu.targetZ - obsZ + dropM, Math.max(1, distM)) * 180) / Math.PI;
+    const subjAngDeg = (Math.atan(Math.max(12, activeTargetGeo.subjHeight) / Math.max(1, distM)) * 180) / Math.PI;
     const bodyDiamDeg = bodyState ? (bodyState.semi_diam_rad * 2 * 180) / Math.PI : 0.54;
     const scaleRatio = bodyDiamDeg / Math.max(0.05, subjAngDeg);
     return { distKm: distM / 1000, azDeg, targetAltDeg, bodyDiamDeg, scaleRatio };
   });
 
+  function syncUrlState(): void {
+    if (typeof window === 'undefined') return;
+    const next = new URLSearchParams(window.location.search);
+    next.set('locality', selectedSlug);
+    next.set('date', dateStr);
+    next.set('body', body);
+    const qs = next.toString();
+    window.history.replaceState(null, '', `${window.location.pathname}?${qs}`);
+  }
+
+  function showSnapFeedback(msg: string, tether: [[number, number], [number, number]] | null = null): void {
+    snapBanner = msg;
+    snapTether = tether;
+    if (snapTimer) clearTimeout(snapTimer);
+    snapTimer = setTimeout(() => {
+      snapBanner = null;
+      snapTether = null;
+    }, 2600);
+  }
+
   function updateBodyState(): void {
-    if (status !== 'ready' || !activeLandmark) return;
-    const lat = camLonLat ? camLonLat[1] : activeLandmark.lat_deg;
-    const lon = camLonLat ? camLonLat[0] : activeLandmark.lon_deg;
-    const elev = camEnu ? camEnu.gz + 1.7 : activeLandmark.base_elev_m;
+    if (status !== 'ready' || !activeTargetGeo) return;
+    const lat = camLonLat ? camLonLat[1] : activeTargetGeo.lat_deg;
+    const lon = camLonLat ? camLonLat[0] : activeTargetGeo.lon_deg;
+    const elev = camEnu ? camEnu.gz + 1.7 : activeTargetGeo.fallbackElev;
     bodyState = engine.bodyStateAt(body, dayStartUtcMs + Math.round(timeRelS) * 1000, lat, lon, elev);
   }
 
   async function refreshHorizon(e: number, n: number): Promise<void> {
     if (status !== 'ready') return;
-    horizonProfile = await engine.horizon360(e, n, 360, true);
+    const seq = ++horizonSeq;
+    const prof = await engine.horizon360(e, n, 360, true);
+    if (seq !== horizonSeq) return;
+    horizonProfile = prof;
+  }
+
+  function scheduleInverseRecompute(delayMs = 90): void {
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null;
+      void recomputeInverse();
+    }, delayMs);
   }
 
   async function recomputeInverse(): Promise<void> {
-    if (status !== 'ready' || !activeLandmark) return;
+    if (status !== 'ready' || !activeTargetGeo || !targetEnu || !activeInverseParams) return;
+    const seq = ++inverseSeq;
     computing = true;
     try {
-      const tEnu = engine.wgs84ToEnu(activeLandmark.lat_deg, activeLandmark.lon_deg);
-      const tGz = engine.sampleGroundZ(tEnu.east_m, tEnu.north_m);
-      const targetZ =
-        (Number.isFinite(tGz) ? tGz : activeLandmark.base_elev_m) +
-        Math.max(8, activeLandmark.top_elev_m - activeLandmark.base_elev_m) * 0.6;
-      targetPatch = engine.getTargetPatch(tEnu.east_m, tEnu.north_m, 640, 10);
+      targetPatch = engine.getTargetPatch(targetEnu.e, targetEnu.n, 640, 10);
+
+      // Update pre-calculated 24h "close to horizon" windows + Moon phase summary.
+      dayEphemeris = engine.getDayEphemeris(
+        body,
+        dayStartUtcMs,
+        dayDurationS,
+        activeTargetGeo.lat_deg,
+        activeTargetGeo.lon_deg,
+        targetEnu.gz,
+        altMinDeg,
+        altMaxDeg,
+        120
+      );
 
       const track = engine.buildHorizonTrack(
         body,
         dayStartUtcMs,
-        activeLandmark.lat_deg,
-        activeLandmark.lon_deg,
-        Number.isFinite(tGz) ? tGz : activeLandmark.base_elev_m,
+        activeTargetGeo.lat_deg,
+        activeTargetGeo.lon_deg,
+        targetEnu.gz,
         altMinDeg,
         altMaxDeg,
         60
       );
+      if (seq !== inverseSeq) return;
       activeTrack = track;
 
-      const params: InverseParams = {
-        target_e_m: tEnu.east_m,
-        target_n_m: tEnu.north_m,
-        target_z_m: targetZ,
-        min_dist_m: activeLandmark.default_min_dist_m,
-        max_dist_m: activeLandmark.default_max_dist_m,
-        eye_height_m: 1.7,
-        refraction_k: 0.13,
-        az_tol_rad: (0.85 * Math.PI) / 180,
-        alt_tol_rad: (0.85 * Math.PI) / 180,
-        trails_only: trailsOnly,
-        stride: 2, // 10 m live grid (1200×1200)
-        target_clearance_radius_m: 25.0,
-        sky_max_range_m: 50000.0,
-      };
+      const res = await engine.solveInverse(activeInverseParams, track, 5);
+      if (seq !== inverseSeq) return;
 
-      const res = await engine.solveInverse(params, track, 5);
       contourRgba = res.rgba;
       contourWidth = res.width;
       contourHeight = res.height;
@@ -173,18 +288,21 @@
           setTimeWindowAround(midT);
           timeRelS = midT;
           snappedTRelS = midT;
+        } else {
+          setTimeWindowAround(dayDurationS * 0.5);
+          timeRelS = dayDurationS * 0.5;
+          snappedTRelS = null;
         }
         updateBodyState();
       }
     } finally {
-      computing = false;
+      if (seq === inverseSeq) computing = false;
     }
   }
 
   function setTimeWindowAround(centerT: number): void {
-    // Zoom bottom time scrubber to a +/- 90 minute window around the active alignment event.
     windowMinS = Math.max(0, Math.floor((centerT - 5400) / 60) * 60);
-    windowMaxS = Math.min(86400, Math.ceil((centerT + 5400) / 60) * 60);
+    windowMaxS = Math.min(dayDurationS, Math.ceil((centerT + 5400) / 60) * 60);
   }
 
   function selectCandidate(idx: number): void {
@@ -194,7 +312,6 @@
     const ll = engine.enuToWgs84(spot.e_m, spot.n_m);
     camLonLat = [ll.lon_deg, ll.lat_deg];
     camEnu = { e: spot.e_m, n: spot.n_m, gz: spot.ground_z_m };
-    // Auto-snap bottom time-scrubber bar to the optimal alignment timestamp t*.
     snappedTRelS = spot.t_rel_s;
     timeRelS = spot.t_rel_s;
     setTimeWindowAround(spot.t_rel_s);
@@ -202,18 +319,90 @@
     void refreshHorizon(spot.e_m, spot.n_m);
   }
 
-  function handleCamClick(lon: number, lat: number): void {
-    if (status !== 'ready' || !activeLandmark) return;
-    const enu = engine.wgs84ToEnu(lat, lon);
-    const gz = engine.sampleGroundZ(enu.east_m, enu.north_m);
-    if (!Number.isFinite(gz)) return;
-    selectedSpotIdx = null;
-    camLonLat = [lon, lat];
-    camEnu = { e: enu.east_m, n: enu.north_m, gz };
+  function handleMapClick(lon: number, lat: number, altKey: boolean): void {
+    if (status !== 'ready' || !activeTargetGeo || !targetEnu) return;
+    const clickedEnu = engine.wgs84ToEnu(lat, lon);
+    const gzClicked = engine.sampleGroundZ(clickedEnu.east_m, clickedEnu.north_m);
+    if (!Number.isFinite(gzClicked)) return;
 
-    // Auto-snap time slider to closest azimuth match in the current day's horizon track.
-    const tEnu = engine.wgs84ToEnu(activeLandmark.lat_deg, activeLandmark.lon_deg);
-    const targetAz = ((Math.atan2(tEnu.east_m - enu.east_m, tEnu.north_m - enu.north_m) + Math.PI * 2) % (Math.PI * 2));
+    const bypassSnap = altKey || !magnetismOn;
+
+    // TARGET ("Shoot This") mode: select known landmark or place custom subject pin.
+    if (placementMode === 'target') {
+      if (!bypassSnap) {
+        for (const lm of landmarks) {
+          const lmEnu = engine.wgs84ToEnu(lm.lat_deg, lm.lon_deg);
+          if (Math.hypot(lmEnu.east_m - clickedEnu.east_m, lmEnu.north_m - clickedEnu.north_m) <= 160) {
+            customTargetLonLat = null;
+            activeLandmarkId = lm.id;
+            showSnapFeedback(`🧲 Target snapped to ${lm.name}`, [
+              [lon, lat],
+              [lm.lon_deg, lm.lat_deg],
+            ]);
+            void recomputeInverse();
+            return;
+          }
+        }
+      }
+      customTargetLonLat = [lon, lat];
+      showSnapFeedback(`🎯 Custom target placed (+${customTargetHeightM.toFixed(0)} m)`);
+      void recomputeInverse();
+      return;
+    }
+
+    // CAMERA ("Stand Here") mode with smart magnetism (Ranked Spots -> KČT Trails -> Paths).
+    let finalE = clickedEnu.east_m;
+    let finalN = clickedEnu.north_m;
+    let finalLon = lon;
+    let finalLat = lat;
+    let finalGz = gzClicked;
+
+    if (!bypassSnap) {
+      let bestCandIdx = -1;
+      let bestCandD = 120;
+      for (let i = 0; i < candidates.length; i++) {
+        const d = Math.hypot(candidates[i].e_m - clickedEnu.east_m, candidates[i].n_m - clickedEnu.north_m);
+        if (d < bestCandD) {
+          bestCandD = d;
+          bestCandIdx = i;
+        }
+      }
+      if (bestCandIdx >= 0) {
+        const spot = candidates[bestCandIdx];
+        const ll = engine.enuToWgs84(spot.e_m, spot.n_m);
+        selectCandidate(bestCandIdx);
+        showSnapFeedback(
+          `🧲 Snapped to #${bestCandIdx + 1} spot (${Math.round(spot.score * 100)}%)`,
+          [
+            [lon, lat],
+            [ll.lon_deg, ll.lat_deg],
+          ]
+        );
+        return;
+      }
+
+      const trailSnap = engine.snapCameraTrail(clickedEnu.east_m, clickedEnu.north_m, 120);
+      if (trailSnap.snapped) {
+        const ll = engine.enuToWgs84(trailSnap.e_m, trailSnap.n_m);
+        finalE = trailSnap.e_m;
+        finalN = trailSnap.n_m;
+        finalLon = ll.lon_deg;
+        finalLat = ll.lat_deg;
+        finalGz = trailSnap.ground_z_m;
+        const label = trailSnap.kind === 'tourist_trail' ? 'KČT Trail' : 'Path / Road';
+        showSnapFeedback(`🧲 Snapped to ${label} · ${trailSnap.dist_m.toFixed(0)} m`, [
+          [lon, lat],
+          [finalLon, finalLat],
+        ]);
+      }
+    }
+
+    selectedSpotIdx = null;
+    camLonLat = [finalLon, finalLat];
+    camEnu = { e: finalE, n: finalN, gz: finalGz };
+
+    const targetAz =
+      (Math.atan2(targetEnu.e - finalE, targetEnu.n - finalN) + Math.PI * 2) % (Math.PI * 2);
     if (activeTrack.length > 0) {
       let best = activeTrack[0];
       let bestDiff = Infinity;
@@ -230,31 +419,53 @@
       setTimeWindowAround(best.t_rel_s);
     }
     updateBodyState();
-    void refreshHorizon(enu.east_m, enu.north_m);
+    void refreshHorizon(finalE, finalN);
+  }
+
+  async function loadTrailsForSlug(slug: string, seq: number): Promise<void> {
+    try {
+      const resp = await fetch(`${import.meta.env.BASE_URL}trails/${slug}.geojson`);
+      if (!resp.ok) {
+        if (seq === localitySeq) trailsGeoJson = null;
+        return;
+      }
+      const json = (await resp.json()) as TrailsGeoJson;
+      if (seq === localitySeq) trailsGeoJson = json;
+    } catch {
+      if (seq === localitySeq) trailsGeoJson = null;
+    }
   }
 
   async function loadLocality(slug: string): Promise<void> {
+    const seq = ++localitySeq;
     status = 'loading';
     errorMsg = null;
     try {
-      const info = await engine.loadPack(`${import.meta.env.BASE_URL}packs/${slug}.v1.lpk`, 4);
+      const info = await engine.loadPack(`${import.meta.env.BASE_URL}packs/${slug}.v1.lpk`, 0);
+      if (seq !== localitySeq) return;
       selectedSlug = slug;
       landmarks = info.metadata.landmarks;
       activeLandmarkId = info.metadata.landmarks[0]?.id ?? '';
+      customTargetLonLat = null;
       camLonLat = null;
       camEnu = null;
       selectedSpotIdx = null;
       horizonProfile = null;
+      dayEphemeris = null;
       bounds = info.bounds;
       hillshade = info.hillshade;
-      viewfinderTerrain = engine.getViewfinderTerrain(8, 8);
+      const cellM = info.bounds.cell_size_m;
+      viewfinderTerrain = engine.getViewfinderTerrain(cellM >= 9.5 ? 4 : 8, cellM >= 9.5 ? 4 : 8);
       targetPatch = null;
       backend = info.backend;
       adapterName = info.adapterName;
       computing = true;
       status = 'ready';
+      syncUrlState();
+      void loadTrailsForSlug(slug, seq);
       await recomputeInverse();
     } catch (err) {
+      if (seq !== localitySeq) return;
       errorMsg = err instanceof Error ? err.message : String(err);
       status = 'error';
     }
@@ -271,10 +482,12 @@
   };
 
   onMount(() => {
-    void loadLocality('palava');
+    void loadLocality(selectedSlug);
   });
 
   onDestroy(() => {
+    if (debounceTimer) clearTimeout(debounceTimer);
+    if (snapTimer) clearTimeout(snapTimer);
     engine.dispose();
   });
 </script>
@@ -290,71 +503,124 @@
       {contourHeight}
       {landmarks}
       {activeLandmarkId}
+      {customTargetLonLat}
       {candidates}
       {selectedSpotIdx}
       {camLonLat}
       bodyAzDeg={bodyState ? (bodyState.azimuth_rad * 180) / Math.PI : null}
       {hFovDeg}
+      {trailsGeoJson}
+      {showTrails}
+      {snapTether}
       {toLonLat}
-      oncamclick={handleCamClick}
+      oncamclick={handleMapClick}
       onselectspot={selectCandidate}
       onselectlandmark={(id) => {
+        customTargetLonLat = null;
         activeLandmarkId = id;
         void recomputeInverse();
       }}
     />
 
-    <!-- Top-left status pill -->
-    <div class="stage-status">
-      <span class="brand">LUNARIA</span>
-      <span class="sep">·</span>
-      <span>{activeLandmark ? activeLandmark.name : selectedSlug}</span>
-      {#if status === 'loading'}
-        <span class="badge">Loading pack…</span>
-      {:else if status === 'error'}
-        <span class="badge err">{errorMsg}</span>
-      {:else if computing}
-        <span class="badge">Computing…</span>
-      {/if}
+    <!-- Left expandable Date & Moon Phase Calendar Drawer -->
+    <CalendarDrawer
+      open={calendarOpen}
+      ready={status === 'ready'}
+      {dateStr}
+      {body}
+      cacheKey={calendarCacheKey}
+      {dayEphemeris}
+      targetName={activeTargetGeo?.name ?? ''}
+      {altMinDeg}
+      {altMaxDeg}
+      obsLatDeg={activeTargetGeo?.lat_deg ?? 48.8758}
+      obsLonDeg={activeTargetGeo?.lon_deg ?? 16.6619}
+      obsElevOrthoM={targetEnu?.gz ?? 420}
+      inverseParams={activeInverseParams}
+      getMonthEphemeris={(b, s, d, la, lo, el, amin, amax) =>
+        engine.getMonthEphemeris(b, s, d, la, lo, el, amin, amax)}
+      scoreDaysAlignment={(b, p, dn, s, d, la, lo, el, amin, amax) =>
+        engine.scoreDaysAlignment(b, p, dn, s, d, la, lo, el, amin, amax)}
+      findNextFullMoonUtcMs={(ms) => engine.findNextFullMoonUtcMs(ms)}
+      ontoggle={(v) => (calendarOpen = v)}
+      ondatechange={(d) => {
+        dateStr = d;
+        syncUrlState();
+        void recomputeInverse();
+      }}
+    />
+
+    <!-- Top-center compact tactical mode bar (Stand Here / Shoot This / Snap / Trails) -->
+    <div class="tactical-bar" data-testid="tactical-bar">
+      <button
+        type="button"
+        class={['t-btn', placementMode === 'camera' && 'active']}
+        onclick={() => (placementMode = 'camera')}
+        title="Click map to place Camera position"
+      >
+        Stand Here
+      </button>
+      <button
+        type="button"
+        class={['t-btn target', placementMode === 'target' && 'active']}
+        onclick={() => (placementMode = 'target')}
+        title="Click landmark or any terrain point to Shoot"
+      >
+        Shoot This
+      </button>
+      <button
+        type="button"
+        class={['t-btn snap', magnetismOn && 'active']}
+        onclick={() => (magnetismOn = !magnetismOn)}
+        title="Magnetic snap to suggested spots & KČT trails (hold Alt to bypass)"
+      >
+        Snap
+      </button>
+      <button
+        type="button"
+        class={['t-btn trail', showTrails && 'active']}
+        onclick={() => (showTrails = !showTrails)}
+        title="Toggle KČT tourist trail overlay"
+      >
+        Trails
+      </button>
     </div>
 
-    <!-- Legend & required ČÚZK CC BY 4.0 attribution -->
-    <div class="map-footer">
-      <div class="legend">
-        <span><i style="background: var(--accent-cyan)"></i>50% Viable</span>
-        <span><i style="background: var(--accent-silver)"></i>70% Strong</span>
-        <span><i style="background: var(--accent-moonlight)"></i>90% Prime</span>
+    <!-- Top-left status badge when calendar is collapsed -->
+    {#if !calendarOpen}
+      <div class="stage-status">
+        <span class="brand">LUNARIA</span>
+        {#if activeTargetGeo}
+          <span class="sep">·</span>
+          <span>{activeTargetGeo.name}</span>
+        {/if}
+        {#if status === 'loading'}
+          <span class="badge">Loading…</span>
+        {:else if status === 'error'}
+          <span class="badge err">{errorMsg}</span>
+        {/if}
+      </div>
+    {/if}
+
+    {#if snapBanner}
+      <div class="snap-toast mono" data-testid="snap-toast">{snapBanner}</div>
+    {/if}
+
+    <!-- Bottom-left legend + required CC BY 4.0 attribution -->
+    <div class={['map-footer', calendarOpen && 'shifted']}>
+      <div class="legend mono">
+        <span><i style="background:#38bdf8"></i>50% Viable</span>
+        <span><i style="background:#bae6fd"></i>70% Strong</span>
+        <span><i style="background:#fef3c7"></i>90% Prime</span>
       </div>
       <div class="attribution">{CUZK_ATTRIBUTION}</div>
     </div>
 
-    <!-- Bottom Time Scrubber Bar (auto-snaps to t*, manually scrubbable) -->
-    <TimeScrubber
-      {body}
-      {dayStartUtcMs}
-      {timeRelS}
-      {windowMinS}
-      {windowMaxS}
-      {snappedTRelS}
-      {bodyState}
-      {pipExpanded}
-      ontimechange={(t) => {
-        timeRelS = t;
-        updateBodyState();
-      }}
-      onsnap={() => {
-        if (snappedTRelS !== null) {
-          timeRelS = snappedTRelS;
-          updateBodyState();
-        }
-      }}
-    />
-
-    <!-- Dedicated Unreal-style 3D Camera PiP (Three.js r188 WebGPURenderer, separate canvas) -->
+    <!-- Dedicated 3D Telephoto Camera PiP sitting cleanly above full-width bottom timeline -->
     <CameraPip
       terrain={viewfinderTerrain}
       {landmarks}
-      {activeLandmark}
+      activeLandmark={customTargetLonLat ? null : activeLandmark}
       {targetEnu}
       {targetPatch}
       {camEnu}
@@ -369,6 +635,31 @@
       ontoggleexpand={() => (pipExpanded = !pipExpanded)}
     />
 
+    <!-- Full-width bottom 24h time scrubber with pre-calculated horizon zones -->
+    <TimeScrubber
+      {body}
+      {dayStartUtcMs}
+      {dayDurationS}
+      {timeRelS}
+      {windowMinS}
+      {windowMaxS}
+      zoomed={timelineZoomed}
+      horizonWindows={dayEphemeris?.horizon_windows ?? []}
+      {snappedTRelS}
+      {bodyState}
+      ontimechange={(t) => {
+        timeRelS = t;
+        updateBodyState();
+      }}
+      onsnap={() => {
+        if (snappedTRelS !== null) {
+          timeRelS = snappedTRelS;
+          updateBodyState();
+        }
+      }}
+      ontogglezoom={() => (timelineZoomed = !timelineZoomed)}
+    />
+
     {#if !menuOpen}
       <button type="button" class="menu-reopen" onclick={() => (menuOpen = true)}>Menu</button>
     {/if}
@@ -379,8 +670,9 @@
       {selectedSlug}
       {landmarks}
       {activeLandmarkId}
+      isCustomTarget={customTargetLonLat !== null}
+      {customTargetHeightM}
       {body}
-      {dateStr}
       {altMinDeg}
       {altMaxDeg}
       {trailsOnly}
@@ -399,20 +691,22 @@
       onclose={() => (menuOpen = false)}
       onlocalitychange={(s) => void loadLocality(s)}
       onlandmarkchange={(id) => {
+        customTargetLonLat = null;
         activeLandmarkId = id;
         void recomputeInverse();
       }}
+      oncustomheightchange={(h) => {
+        customTargetHeightM = h;
+        scheduleInverseRecompute(120);
+      }}
       onbodychange={(b) => {
         body = b;
-        void recomputeInverse();
-      }}
-      ondatechange={(d) => {
-        dateStr = d;
+        syncUrlState();
         void recomputeInverse();
       }}
       onaltmaxchange={(v) => {
         altMaxDeg = v;
-        void recomputeInverse();
+        scheduleInverseRecompute(90);
       }}
       ontrailschange={(v) => {
         trailsOnly = v;
@@ -442,20 +736,74 @@
     overflow: hidden;
   }
 
-  .stage-status {
+  .tactical-bar {
     position: absolute;
     top: 12px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px;
+    border-radius: 9px;
+    background: rgba(7, 13, 25, 0.9);
+    border: 1px solid var(--border-lunar);
+    backdrop-filter: blur(10px);
+    box-shadow: 0 10px 24px rgba(0, 0, 0, 0.45);
+    z-index: 10;
+  }
+
+  .t-btn {
+    border: 1px solid transparent;
+    background: transparent;
+    padding: 4px 10px;
+    border-radius: 6px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .t-btn:hover {
+    color: var(--text-primary);
+    background: rgba(148, 163, 184, 0.12);
+  }
+
+  .t-btn.active {
+    color: var(--text-lunar);
+    background: rgba(56, 189, 248, 0.18);
+    border-color: rgba(56, 189, 248, 0.5);
+  }
+
+  .t-btn.target.active {
+    color: var(--accent-moonlight);
+    background: rgba(254, 243, 199, 0.16);
+    border-color: rgba(254, 243, 199, 0.48);
+  }
+
+  .t-btn.snap.active,
+  .t-btn.trail.active {
+    color: #6ee7b7;
+    background: rgba(16, 185, 129, 0.16);
+    border-color: rgba(52, 211, 153, 0.48);
+  }
+
+  .stage-status {
+    position: absolute;
+    top: 52px;
     left: 12px;
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 6px 12px;
+    gap: 7px;
+    padding: 5px 11px;
     border-radius: 8px;
     background: var(--bg-panel);
-    border: 1px solid var(--border-lunar);
+    border: 1px solid var(--border-subtle);
     backdrop-filter: blur(10px);
-    font-size: 12px;
+    font-size: 11.5px;
     z-index: 8;
+    transition: left 180ms ease;
   }
 
   .brand {
@@ -483,22 +831,42 @@
     color: #fecaca;
   }
 
+  .snap-toast {
+    position: absolute;
+    top: 56px;
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: rgba(6, 78, 59, 0.9);
+    border: 1px solid rgba(52, 211, 153, 0.55);
+    color: #d1fae5;
+    font-size: 11px;
+    pointer-events: none;
+    z-index: 14;
+  }
+
   .map-footer {
     position: absolute;
-    bottom: 94px;
+    bottom: 102px;
     left: 12px;
     display: flex;
     flex-direction: column;
-    gap: 5px;
-    font-size: 11px;
+    gap: 4px;
+    font-size: 10.5px;
     color: var(--text-secondary);
     z-index: 8;
+    transition: left 180ms ease;
+  }
+
+  .map-footer.shifted {
+    left: 320px;
   }
 
   .legend {
     display: flex;
     gap: 10px;
-    padding: 4px 10px;
+    padding: 4px 9px;
     border-radius: 7px;
     background: var(--bg-panel);
     border: 1px solid var(--border-subtle);
@@ -512,8 +880,8 @@
 
   .legend i {
     display: inline-block;
-    width: 8px;
-    height: 8px;
+    width: 7px;
+    height: 7px;
     border-radius: 999px;
   }
 

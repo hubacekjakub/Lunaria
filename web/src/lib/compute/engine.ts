@@ -1,17 +1,20 @@
 // Unified browser compute facade: prefers offscreen WebGPU WGSL kernels
 // and transparently falls back to `terrain-wasm` inside a dedicated Web Worker.
 
-import initWasm, { LocalityEngine } from '../wasm-pkg/terrain_wasm.js';
+import initWasm, { LocalityEngine, next_full_moon_utc_ms } from '../wasm-pkg/terrain_wasm.js';
 import type {
   BoundsWgs84,
   CandidateSpot,
   CelestialBody,
   ComputeBackend,
+  DayAlignmentSummary,
+  DayEphemerisSummary,
   EnuOrigin,
   HorizonProfile,
   InverseParams,
   InverseResult,
   LoadedLocalityInfo,
+  MagneticSnapResult,
   PackMetadata,
   TargetPatchData,
   TopocentricState,
@@ -77,7 +80,6 @@ export class LunariaComputeEngine {
     }
     const arrayBuf = await resp.arrayBuffer();
     this.lastPackBuf = arrayBuf;
-    this.lastHillshadeStride = hillshadeStride;
     const bytes = new Uint8Array(arrayBuf);
 
     // Always instantiate a local WASM engine for fast boundary math, ephemeris tracks & hillshade.
@@ -87,10 +89,13 @@ export class LunariaComputeEngine {
     const metadata = JSON.parse(this.wasmEngine.metadata_json()) as PackMetadata;
     const origin = JSON.parse(this.wasmEngine.origin_json()) as EnuOrigin;
     const bounds = JSON.parse(this.wasmEngine.bounds_wgs84_json()) as BoundsWgs84;
+    const effectiveStride =
+      hillshadeStride > 0 ? hillshadeStride : bounds.cell_size_m >= 9.5 ? 2 : 4;
+    this.lastHillshadeStride = effectiveStride;
 
-    const hsRgba = this.wasmEngine.compute_hillshade_rgba(hillshadeStride);
-    const hw = Math.ceil(bounds.inner_width / hillshadeStride);
-    const hh = Math.ceil(bounds.inner_height / hillshadeStride);
+    const hsRgba = this.wasmEngine.compute_hillshade_rgba(effectiveStride);
+    const hw = Math.ceil(bounds.inner_width / effectiveStride);
+    const hh = Math.ceil(bounds.inner_height / effectiveStride);
 
     // Attempt WebGPU WGSL backend first.
     this.gpu?.dispose();
@@ -246,6 +251,96 @@ export class LunariaComputeEngine {
     return JSON.parse(
       this.reqEngine().body_state_at_json(body, utcUnixMs, latDeg, lonDeg, elevOrthoM)
     );
+  }
+
+  getDayEphemeris(
+    body: CelestialBody,
+    dayStartUtcMs: number,
+    dayDurationS: number,
+    obsLatDeg: number,
+    obsLonDeg: number,
+    obsElevOrthoM: number,
+    altMinDeg: number,
+    altMaxDeg: number,
+    stepS = 120
+  ): DayEphemerisSummary {
+    return JSON.parse(
+      this.reqEngine().horizon_windows_json(
+        body,
+        dayStartUtcMs,
+        dayDurationS,
+        obsLatDeg,
+        obsLonDeg,
+        obsElevOrthoM,
+        altMinDeg,
+        altMaxDeg,
+        stepS
+      )
+    );
+  }
+
+  getMonthEphemeris(
+    body: CelestialBody,
+    dayStartsUtcMs: number[],
+    dayDurationsS: number[],
+    obsLatDeg: number,
+    obsLonDeg: number,
+    obsElevOrthoM: number,
+    altMinDeg: number,
+    altMaxDeg: number
+  ): DayEphemerisSummary[] {
+    return JSON.parse(
+      this.reqEngine().month_ephemeris_json(
+        body,
+        new Float64Array(dayStartsUtcMs),
+        new Float64Array(dayDurationsS),
+        obsLatDeg,
+        obsLonDeg,
+        obsElevOrthoM,
+        altMinDeg,
+        altMaxDeg
+      )
+    );
+  }
+
+  scoreDaysAlignment(
+    body: CelestialBody,
+    params: InverseParams,
+    dayNumbers: number[],
+    dayStartsUtcMs: number[],
+    dayDurationsS: number[],
+    obsLatDeg: number,
+    obsLonDeg: number,
+    obsElevOrthoM: number,
+    altMinDeg: number,
+    altMaxDeg: number
+  ): DayAlignmentSummary[] {
+    return JSON.parse(
+      this.reqEngine().score_days_alignment_json(
+        body,
+        JSON.stringify(params),
+        new Uint32Array(dayNumbers),
+        new Float64Array(dayStartsUtcMs),
+        new Float64Array(dayDurationsS),
+        obsLatDeg,
+        obsLonDeg,
+        obsElevOrthoM,
+        altMinDeg,
+        altMaxDeg
+      )
+    );
+  }
+
+  findNextFullMoonUtcMs(fromUtcMs: number): number {
+    return next_full_moon_utc_ms(fromUtcMs);
+  }
+
+  snapCameraTrail(eastM: number, northM: number, maxRadiusM = 120): MagneticSnapResult {
+    return JSON.parse(this.reqEngine().snap_camera_trail_json(eastM, northM, maxRadiusM));
+  }
+
+  innerCellM(): number {
+    return this.reqEngine().inner_cell_m();
   }
 
   private async fallbackToWorker(): Promise<void> {

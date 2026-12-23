@@ -4,7 +4,9 @@
     BoundsWgs84,
     CandidateSpot,
     HillshadeResult,
+    LandmarkCategory,
     LandmarkConfig,
+    TrailsGeoJson,
   } from '../compute/types';
   import { cuzkTileUrl, type BasemapKind } from './cuzk-styles';
 
@@ -17,13 +19,17 @@
     contourHeight: number;
     landmarks: LandmarkConfig[];
     activeLandmarkId: string;
+    customTargetLonLat: [number, number] | null;
     candidates: CandidateSpot[];
     selectedSpotIdx: number | null;
     camLonLat: [number, number] | null;
     bodyAzDeg: number | null;
     hFovDeg: number;
+    trailsGeoJson: TrailsGeoJson | null;
+    showTrails: boolean;
+    snapTether: [[number, number], [number, number]] | null;
     toLonLat: (e: number, n: number) => [number, number];
-    oncamclick: (lon: number, lat: number) => void;
+    oncamclick: (lon: number, lat: number, altKey: boolean) => void;
     onselectspot: (idx: number) => void;
     onselectlandmark: (id: string) => void;
   }
@@ -37,11 +43,15 @@
     contourHeight,
     landmarks,
     activeLandmarkId,
+    customTargetLonLat,
     candidates,
     selectedSpotIdx,
     camLonLat,
     bodyAzDeg,
     hFovDeg,
+    trailsGeoJson,
+    showTrails,
+    snapTether,
     toLonLat,
     oncamclick,
     onselectspot,
@@ -52,6 +62,15 @@
   const MAX_CACHE_TILES = 160;
   const MIN_ZOOM = 6;
   const MAX_ZOOM = 17;
+
+  const CATEGORY_GLYPH: Record<LandmarkCategory, string> = {
+    castle: '♜',
+    peak: '▲',
+    rock: '◆',
+    tower: '⌖',
+    cathedral: '✝',
+    custom: '◎',
+  };
 
   let hostEl: HTMLDivElement | undefined = $state();
   let canvasEl: HTMLCanvasElement | undefined = $state();
@@ -108,18 +127,14 @@
     const ws = worldSize();
     const cx = lonToMercX(centerLon) * ws;
     const cy = latToMercY(centerLat) * ws;
-    const x = lonToMercX(lon) * ws - cx + viewW / 2;
-    const y = latToMercY(lat) * ws - cy + viewH / 2;
-    return [x, y];
+    return [lonToMercX(lon) * ws - cx + viewW / 2, latToMercY(lat) * ws - cy + viewH / 2];
   }
 
   function screenToLonLat(sx: number, sy: number): [number, number] {
     const ws = worldSize();
     const cx = lonToMercX(centerLon) * ws;
     const cy = latToMercY(centerLat) * ws;
-    const mx = (cx + (sx - viewW / 2)) / ws;
-    const my = (cy + (sy - viewH / 2)) / ws;
-    return [mercXToLon(mx), mercYToLat(my)];
+    return [mercXToLon((cx + (sx - viewW / 2)) / ws), mercYToLat((cy + (sy - viewH / 2)) / ws)];
   }
 
   function paintOffscreen(
@@ -155,27 +170,20 @@
     const minY = Math.min(latToMercY(nw[1]), latToMercY(ne[1]));
     const maxY = Math.max(latToMercY(sw[1]), latToMercY(se[1]));
 
-    const padLeft = 40;
+    const padLeft = 60;
     const padRight = Math.min(320, viewW * 0.3);
-    const padTop = 40;
-    const padBottom = 90;
+    const padTop = 64;
+    const padBottom = 118;
     const availW = Math.max(120, viewW - padLeft - padRight);
     const availH = Math.max(120, viewH - padTop - padBottom);
 
-    const dx = Math.max(1e-6, maxX - minX);
-    const dy = Math.max(1e-6, maxY - minY);
-    const zx = Math.log2(availW / (dx * TILE_SIZE));
-    const zy = Math.log2(availH / (dy * TILE_SIZE));
+    const zx = Math.log2(availW / (Math.max(1e-6, maxX - minX) * TILE_SIZE));
+    const zy = Math.log2(availH / (Math.max(1e-6, maxY - minY) * TILE_SIZE));
     zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Math.min(zx, zy)));
 
     const ws = worldSize();
-    const midX = (minX + maxX) / 2;
-    const midY = (minY + maxY) / 2;
-    // Shift camera slightly so bounds sit centered in the unoccluded area.
-    const offsetPxX = (padRight - padLeft) / 2;
-    const offsetPxY = (padBottom - padTop) / 2;
-    centerLon = mercXToLon(midX + offsetPxX / ws);
-    centerLat = mercYToLat(midY + offsetPxY / ws);
+    centerLon = mercXToLon((minX + maxX) / 2 + (padRight - padLeft) / 2 / ws);
+    centerLat = mercYToLat((minY + maxY) / 2 + (padBottom - padTop) / 2 / ws);
   }
 
   function getTile(kind: BasemapKind, z: number, x: number, y: number): HTMLImageElement | null {
@@ -190,10 +198,6 @@
     }
 
     tileCache.set(key, 'loading');
-    const url = cuzkTileUrl(kind)
-      .replace('{z}', String(z))
-      .replace('{y}', String(y))
-      .replace('{x}', String(x));
     const img = new Image();
     img.decoding = 'async';
     img.onload = () => {
@@ -203,8 +207,48 @@
     img.onerror = () => {
       tileCache.set(key, 'error');
     };
-    img.src = url;
+    img.src = cuzkTileUrl(kind)
+      .replace('{z}', String(z))
+      .replace('{y}', String(y))
+      .replace('{x}', String(x));
     return null;
+  }
+
+  function drawLandmark(
+    ctx: CanvasRenderingContext2D,
+    lon: number,
+    lat: number,
+    label: string,
+    cat: LandmarkCategory,
+    active: boolean
+  ): void {
+    const [sx, sy] = lonLatToScreen(lon, lat);
+    ctx.beginPath();
+    ctx.arc(sx, sy, active ? 14 : 11, 0, Math.PI * 2);
+    ctx.fillStyle = active ? 'rgba(254, 243, 199, 0.16)' : 'rgba(186, 230, 253, 0.1)';
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.arc(sx, sy, active ? 9.5 : 7.5, 0, Math.PI * 2);
+    ctx.fillStyle = '#0b1222';
+    ctx.fill();
+    ctx.lineWidth = 2.4;
+    ctx.strokeStyle = active ? '#fef3c7' : '#bae6fd';
+    ctx.stroke();
+
+    ctx.font = '11px ui-sans-serif, system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = active ? '#fef3c7' : '#bae6fd';
+    ctx.fillText(CATEGORY_GLYPH[cat] ?? '♜', sx, sy + 0.5);
+
+    ctx.font = '600 11px ui-sans-serif, system-ui, sans-serif';
+    ctx.textBaseline = 'top';
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = '#050811';
+    ctx.strokeText(label, sx, sy + 13);
+    ctx.fillStyle = active ? '#fef3c7' : '#e2e8f0';
+    ctx.fillText(label, sx, sy + 13);
   }
 
   function render(): void {
@@ -222,11 +266,10 @@
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    // 1. Background fill
     ctx.fillStyle = '#071020';
     ctx.fillRect(0, 0, viewW, viewH);
 
-    // 2. ČÚZK WMTS tiles (no crossOrigin needed since we never read pixels back)
+    // ČÚZK WMTS tiles
     const tileZ = Math.max(6, Math.min(18, Math.round(zoom)));
     const tileCount = 1 << tileZ;
     const ws = worldSize();
@@ -248,42 +291,94 @@
       for (let tx = minTileX; tx <= maxTileX; tx++) {
         const img = getTile(basemap, tileZ, tx, ty);
         if (!img) continue;
-        const sx = tx * scaledTile - cx + viewW / 2;
-        const sy = ty * scaledTile - cy + viewH / 2;
-        ctx.drawImage(img, sx, sy, scaledTile + 0.5, scaledTile + 0.5);
+        ctx.drawImage(
+          img,
+          tx * scaledTile - cx + viewW / 2,
+          ty * scaledTile - cy + viewH / 2,
+          scaledTile + 0.5,
+          scaledTile + 0.5
+        );
       }
     }
     ctx.filter = 'none';
     ctx.globalAlpha = 1;
     ctx.restore();
 
-    // 3. Hillshade & contour raster overlays aligned to bounds.quad (NW -> SE)
+    // Hillshade & alignment contours
     if (bounds) {
       const [nwX, nwY] = lonLatToScreen(bounds.quad[0][0], bounds.quad[0][1]);
       const [seX, seY] = lonLatToScreen(bounds.quad[2][0], bounds.quad[2][1]);
-      const rw = seX - nwX;
-      const rh = seY - nwY;
-      if (rw > 1 && rh > 1) {
+      if (seX - nwX > 1 && seY - nwY > 1) {
         if (hasHillshade) {
           ctx.globalAlpha = 0.88;
-          ctx.drawImage(hillshadeCanvas, nwX, nwY, rw, rh);
+          ctx.drawImage(hillshadeCanvas, nwX, nwY, seX - nwX, seY - nwY);
         }
         if (hasContour) {
           ctx.globalAlpha = 0.96;
-          ctx.drawImage(contourCanvas, nwX, nwY, rw, rh);
+          ctx.drawImage(contourCanvas, nwX, nwY, seX - nwX, seY - nwY);
         }
         ctx.globalAlpha = 1;
       }
     }
 
-    // 4. Vector overlays (view cone, rays, candidates, landmarks, camera pin)
-    const activeLm = landmarks.find((l) => l.id === activeLandmarkId);
-    if (camLonLat && activeLm) {
-      const [camX, camY] = lonLatToScreen(camLonLat[0], camLonLat[1]);
-      const [lmX, lmY] = lonLatToScreen(activeLm.lon_deg, activeLm.lat_deg);
+    // KČT tourist trails vector overlay
+    if (showTrails && trailsGeoJson) {
+      ctx.save();
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      for (const pass of [
+        { color: 'rgba(5, 8, 17, 0.78)', width: 3.4, dash: [] as number[] },
+        { color: '#34d399', width: 1.7, dash: [6, 4] },
+      ]) {
+        ctx.strokeStyle = pass.color;
+        ctx.lineWidth = pass.width;
+        ctx.setLineDash(pass.dash);
+        ctx.beginPath();
+        for (const f of trailsGeoJson.features) {
+          if (f.geometry.type !== 'MultiLineString') continue;
+          for (const line of f.geometry.coordinates) {
+            if (line.length < 2) continue;
+            const [sx0, sy0] = lonLatToScreen(line[0][0], line[0][1]);
+            ctx.moveTo(sx0, sy0);
+            for (let i = 1; i < line.length; i++) {
+              const [sx, sy] = lonLatToScreen(line[i][0], line[i][1]);
+              ctx.lineTo(sx, sy);
+            }
+          }
+        }
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
 
-      const dLon = activeLm.lon_deg - camLonLat[0];
-      const dLat = activeLm.lat_deg - camLonLat[1];
+    // Magnetic snap tether
+    if (snapTether) {
+      const [x0, y0] = lonLatToScreen(snapTether[0][0], snapTether[0][1]);
+      const [x1, y1] = lonLatToScreen(snapTether[1][0], snapTether[1][1]);
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(x0, y0);
+      ctx.lineTo(x1, y1);
+      ctx.strokeStyle = '#34d399';
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Cone, rays, candidates
+    const activeLm = landmarks.find((l) => l.id === activeLandmarkId);
+    const targetLL: [number, number] | null = customTargetLonLat
+      ? customTargetLonLat
+      : activeLm
+        ? [activeLm.lon_deg, activeLm.lat_deg]
+        : null;
+
+    if (camLonLat && targetLL) {
+      const [camX, camY] = lonLatToScreen(camLonLat[0], camLonLat[1]);
+      const [lmX, lmY] = lonLatToScreen(targetLL[0], targetLL[1]);
+      const dLon = targetLL[0] - camLonLat[0];
+      const dLat = targetLL[1] - camLonLat[1];
       const cosLat = Math.cos((camLonLat[1] * Math.PI) / 180);
       const dist = Math.hypot(dLon * cosLat, dLat);
       if (dist > 1e-6) {
@@ -307,10 +402,9 @@
         ctx.fillStyle = 'rgba(186, 230, 253, 0.14)';
         ctx.fill();
       }
-
       ctx.save();
-      ctx.beginPath();
       ctx.setLineDash([6, 4]);
+      ctx.beginPath();
       ctx.moveTo(camX, camY);
       ctx.lineTo(lmX, lmY);
       ctx.strokeStyle = '#38bdf8';
@@ -323,10 +417,9 @@
       const [camX, camY] = lonLatToScreen(camLonLat[0], camLonLat[1]);
       const azRad = (bodyAzDeg * Math.PI) / 180;
       const cosLat = Math.cos((camLonLat[1] * Math.PI) / 180);
-      const rayDeg = 0.055;
       const [endX, endY] = lonLatToScreen(
-        camLonLat[0] + (Math.sin(azRad) * rayDeg) / cosLat,
-        camLonLat[1] + Math.cos(azRad) * rayDeg
+        camLonLat[0] + (Math.sin(azRad) * 0.055) / cosLat,
+        camLonLat[1] + Math.cos(azRad) * 0.055
       );
       ctx.beginPath();
       ctx.moveTo(camX, camY);
@@ -341,7 +434,7 @@
       const [sx, sy] = lonLatToScreen(ll[0], ll[1]);
       const selected = selectedSpotIdx === idx;
       ctx.beginPath();
-      ctx.arc(sx, sy, selected ? 7 : 5, 0, Math.PI * 2);
+      ctx.arc(sx, sy, selected ? 7.5 : 5.2, 0, Math.PI * 2);
       ctx.fillStyle = selected ? '#fef3c7' : '#38bdf8';
       ctx.fill();
       ctx.lineWidth = 1.5;
@@ -350,15 +443,18 @@
     });
 
     for (const lm of landmarks) {
-      const [sx, sy] = lonLatToScreen(lm.lon_deg, lm.lat_deg);
-      const active = lm.id === activeLandmarkId;
-      ctx.beginPath();
-      ctx.arc(sx, sy, active ? 8 : 6, 0, Math.PI * 2);
-      ctx.fillStyle = '#0b1222';
-      ctx.fill();
-      ctx.lineWidth = 2.5;
-      ctx.strokeStyle = active ? '#fef3c7' : '#bae6fd';
-      ctx.stroke();
+      drawLandmark(
+        ctx,
+        lm.lon_deg,
+        lm.lat_deg,
+        lm.name,
+        lm.category ?? 'castle',
+        !customTargetLonLat && lm.id === activeLandmarkId
+      );
+    }
+
+    if (customTargetLonLat) {
+      drawLandmark(ctx, customTargetLonLat[0], customTargetLonLat[1], 'Custom Target', 'custom', true);
     }
 
     if (camLonLat) {
@@ -396,7 +492,6 @@
       dragState.moved = true;
     }
     if (!dragState.moved) return;
-
     const ws = worldSize();
     centerLon = mercXToLon(lonToMercX(centerLon) - dx / ws);
     centerLat = mercYToLat(latToMercY(centerLat) - dy / ws);
@@ -407,26 +502,23 @@
     if (!dragState || dragState.pointerId !== ev.pointerId || !canvasEl) return;
     const wasDrag = dragState.moved;
     dragState = null;
-    if (canvasEl.hasPointerCapture(ev.pointerId)) {
-      canvasEl.releasePointerCapture(ev.pointerId);
-    }
+    if (canvasEl.hasPointerCapture(ev.pointerId)) canvasEl.releasePointerCapture(ev.pointerId);
     if (wasDrag) return;
 
     const rect = canvasEl.getBoundingClientRect();
     const sx = ev.clientX - rect.left;
     const sy = ev.clientY - rect.top;
 
-    // Hit-test candidates (12 px)
-    for (let i = 0; i < candidates.length; i++) {
-      const ll = toLonLat(candidates[i].e_m, candidates[i].n_m);
-      const [cx, cy] = lonLatToScreen(ll[0], ll[1]);
-      if (Math.hypot(sx - cx, sy - cy) <= 12) {
-        onselectspot(i);
-        return;
+    if (!ev.altKey) {
+      for (let i = 0; i < candidates.length; i++) {
+        const ll = toLonLat(candidates[i].e_m, candidates[i].n_m);
+        const [cx, cy] = lonLatToScreen(ll[0], ll[1]);
+        if (Math.hypot(sx - cx, sy - cy) <= 12) {
+          onselectspot(i);
+          return;
+        }
       }
     }
-
-    // Hit-test landmarks (14 px)
     for (const lm of landmarks) {
       const [lx, ly] = lonLatToScreen(lm.lon_deg, lm.lat_deg);
       if (Math.hypot(sx - lx, sy - ly) <= 14) {
@@ -434,9 +526,8 @@
         return;
       }
     }
-
     const [lon, lat] = screenToLonLat(sx, sy);
-    oncamclick(lon, lat);
+    oncamclick(lon, lat, ev.altKey);
   }
 
   function handleWheel(ev: WheelEvent): void {
@@ -446,13 +537,10 @@
     const sx = ev.clientX - rect.left;
     const sy = ev.clientY - rect.top;
     const [anchorLon, anchorLat] = screenToLonLat(sx, sy);
-    const delta = -ev.deltaY * 0.002;
-    zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoom + delta));
+    zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoom - ev.deltaY * 0.002));
     const ws = worldSize();
-    const mx = lonToMercX(anchorLon) - (sx - viewW / 2) / ws;
-    const my = latToMercY(anchorLat) - (sy - viewH / 2) / ws;
-    centerLon = mercXToLon(mx);
-    centerLat = mercYToLat(my);
+    centerLon = mercXToLon(lonToMercX(anchorLon) - (sx - viewW / 2) / ws);
+    centerLat = mercYToLat(latToMercY(anchorLat) - (sy - viewH / 2) / ws);
     scheduleRender();
   }
 
@@ -466,7 +554,6 @@
       fitToBounds(bounds);
     }
     scheduleRender();
-
     resizeObserver = new ResizeObserver((entries) => {
       const entry = entries[0];
       if (!entry) return;
@@ -505,11 +592,15 @@
     void basemap;
     void landmarks;
     void activeLandmarkId;
+    void customTargetLonLat;
     void candidates;
     void selectedSpotIdx;
     void camLonLat;
     void bodyAzDeg;
     void hFovDeg;
+    void trailsGeoJson;
+    void showTrails;
+    void snapTether;
     scheduleRender();
   });
 
@@ -563,7 +654,7 @@
 
   .fallback-badge {
     position: absolute;
-    top: 52px;
+    bottom: 146px;
     left: 12px;
     padding: 4px 9px;
     border-radius: 6px;

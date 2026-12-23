@@ -200,7 +200,7 @@
   .camera-pip {
     position: absolute;
     right: 14px;
-    bottom: 14px;
+    bottom: 104px;
     width: 306px;
     height: 208px;
     border-radius: 10px;

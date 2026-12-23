@@ -8,6 +8,7 @@
     type LandmarkConfig,
     type TopocentricState,
   } from '../compute/types';
+  import { formatPragueTime } from '../time/czech-time';
   import type { BasemapKind } from '../map/cuzk-styles';
   import HorizonChart from './HorizonChart.svelte';
 
@@ -15,8 +16,9 @@
     selectedSlug: string;
     landmarks: LandmarkConfig[];
     activeLandmarkId: string;
+    isCustomTarget: boolean;
+    customTargetHeightM: number;
     body: CelestialBody;
-    dateStr: string;
     altMinDeg: number;
     altMaxDeg: number;
     trailsOnly: boolean;
@@ -35,8 +37,8 @@
     onclose: () => void;
     onlocalitychange: (slug: string) => void;
     onlandmarkchange: (id: string) => void;
+    oncustomheightchange: (h: number) => void;
     onbodychange: (body: CelestialBody) => void;
-    ondatechange: (date: string) => void;
     onaltmaxchange: (val: number) => void;
     ontrailschange: (val: boolean) => void;
     onbasemapchange: (kind: BasemapKind) => void;
@@ -48,8 +50,9 @@
     selectedSlug,
     landmarks,
     activeLandmarkId,
+    isCustomTarget,
+    customTargetHeightM,
     body,
-    dateStr,
     altMinDeg,
     altMaxDeg,
     trailsOnly,
@@ -68,8 +71,8 @@
     onclose,
     onlocalitychange,
     onlandmarkchange,
+    oncustomheightchange,
     onbodychange,
-    ondatechange,
     onaltmaxchange,
     ontrailschange,
     onbasemapchange,
@@ -82,11 +85,11 @@
   );
 
   function fmtTime(tRelS: number): string {
-    const d = new Date(dayStartUtcMs + Math.round(tRelS) * 1000);
-    return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`;
+    return formatPragueTime(dayStartUtcMs + Math.round(tRelS) * 1000);
   }
 
   function spotTag(mask: number): string {
+    if ((mask & WALK_MASK.TOURIST_TRAIL) !== 0) return 'KČT';
     if ((mask & WALK_MASK.ROAD_PATH) !== 0) return 'Trail';
     if ((mask & WALK_MASK.FOREST_DENSE) !== 0) return 'Forest';
     return 'Open';
@@ -120,6 +123,10 @@
       <option value="prague">Prague (Vyšehrad &amp; Hradčany)</option>
       <option value="trosky">Trosky (Český ráj)</option>
       <option value="landstejn">Hrad Landštejn</option>
+      <option value="jested">Ještěd (Liberec)</option>
+      <option value="karlstejn">Hrad Karlštejn</option>
+      <option value="bezdez">Hrad Bezděz</option>
+      <option value="brno">Brno (Špilberk &amp; Petrov)</option>
     </select>
   </div>
 
@@ -136,7 +143,25 @@
           <option value={lm.id}>{lm.name} ({lm.top_elev_m.toFixed(0)} m)</option>
         {/each}
       </select>
-      {#if activeLandmark}
+      {#if isCustomTarget}
+        <div class="landmark-card">
+          <span>◎ Custom Target</span>
+          <span class="mono lunar">+{customTargetHeightM.toFixed(0)} m</span>
+        </div>
+        <div class="label-row">
+          <label class="label" for="custom-target-h">Subject Height</label>
+          <span class="mono lunar">{customTargetHeightM.toFixed(0)} m</span>
+        </div>
+        <input
+          id="custom-target-h"
+          type="range"
+          min="2"
+          max="120"
+          step="2"
+          value={customTargetHeightM}
+          oninput={(e) => oncustomheightchange(parseFloat((e.currentTarget as HTMLInputElement).value))}
+        />
+      {:else if activeLandmark}
         <div class="landmark-card">
           <span>{activeLandmark.name}</span>
           <span class="mono lunar">{activeLandmark.top_elev_m.toFixed(0)} m</span>
@@ -146,7 +171,7 @@
   </div>
 
   <div class="rail-section">
-    <div class="label">Celestial Body &amp; Date</div>
+    <div class="label">Celestial Body</div>
     <div class="seg-row">
       <button
         type="button"
@@ -163,12 +188,6 @@
         Sun
       </button>
     </div>
-    <input
-      type="date"
-      class="input mono"
-      value={dateStr}
-      onchange={(e) => ondatechange((e.currentTarget as HTMLInputElement).value)}
-    />
   </div>
 
   <div class="rail-section">
@@ -252,7 +271,7 @@
               <span class="spot-tag">{spotTag(spot.walk_mask)}</span>
             </div>
             <div class="spot-meta mono">
-              <span>{fmtTime(spot.t_rel_s)} UTC</span>
+              <span>{fmtTime(spot.t_rel_s)}</span>
               <span>{(spot.dist_m / 1000).toFixed(2)} km</span>
             </div>
           </button>

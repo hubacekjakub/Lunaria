@@ -1,5 +1,64 @@
 export type CelestialBody = 'moon' | 'sun';
 export type ComputeBackend = 'WebGPU' | 'WASM CPU';
+export type LandmarkCategory = 'castle' | 'peak' | 'rock' | 'tower' | 'cathedral' | 'custom';
+export type PlacementMode = 'camera' | 'target';
+
+export interface MoonPhaseInfo {
+  phase_fraction: number;
+  illumination: number;
+  age_days: number;
+  is_waxing: boolean;
+  semi_diam_arcmin: number;
+}
+
+export interface HorizonWindow {
+  start_t_rel_s: number;
+  end_t_rel_s: number;
+  peak_t_rel_s: number;
+  kind: 'rise' | 'set' | 'graze';
+}
+
+export interface DayEphemerisSummary {
+  day: number;
+  day_start_utc_ms: number;
+  moon_phase: MoonPhaseInfo;
+  major_phase: 'new' | 'first_quarter' | 'full' | 'last_quarter' | null;
+  rise_t_rel_s: number | null;
+  set_t_rel_s: number | null;
+  horizon_windows: HorizonWindow[];
+  horizon_sample_count: number;
+}
+
+export interface DayAlignmentSummary {
+  day: number;
+  best_score: number;
+  best_t_rel_s: number;
+  best_dist_m: number;
+  viable_samples: number;
+  on_trail: boolean;
+}
+
+export interface MagneticSnapResult {
+  snapped: boolean;
+  kind: 'tourist_trail' | 'path' | 'none';
+  e_m: number;
+  n_m: number;
+  ground_z_m: number;
+  dist_m: number;
+  walk_mask: number;
+}
+
+export interface TrailsGeoJson {
+  type: 'FeatureCollection';
+  features: Array<{
+    type: 'Feature';
+    properties: Record<string, unknown>;
+    geometry: {
+      type: 'MultiLineString';
+      coordinates: Array<Array<[number, number]>>;
+    };
+  }>;
+}
 
 export interface ParametricPrimitive {
   kind: 'box' | 'cylinder' | 'cone' | 'wall';
@@ -15,6 +74,7 @@ export interface ParametricPrimitive {
 export interface LandmarkConfig {
   id: string;
   name: string;
+  category?: LandmarkCategory;
   lat_deg: number;
   lon_deg: number;
   base_elev_m: number;
@@ -172,4 +232,5 @@ export const WALK_MASK = {
   ROAD_PATH: 0x08,
   FOREST_DENSE: 0x10,
   RESTRICTED: 0x20,
+  TOURIST_TRAIL: 0x40,
 } as const;

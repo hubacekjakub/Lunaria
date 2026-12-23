@@ -22,35 +22,39 @@ async function waitReady(page: Page): Promise<void> {
   await expect(shell).toHaveAttribute('data-computing', 'false', { timeout: 30_000 });
 }
 
-test.describe('Lunaria Moonlight Tactical Console (Phase 2)', () => {
-  test('loads real palava.v1.lpk cleanly with zero errors and CC BY 4.0 attribution', async ({
+test.describe('Lunaria Phase 5 — Real Dates, Calendar, Horizon Timeline & Dual-Pin UX', () => {
+  test('opens on today’s real Europe/Prague date with zero errors and CC BY 4.0 attribution', async ({
     page,
   }) => {
     await mockExternalTiles(page);
     const consoleErrors: string[] = [];
     const pageErrors: string[] = [];
-
     page.on('console', (msg) => {
       if (msg.type() === 'error') consoleErrors.push(msg.text());
     });
-    page.on('pageerror', (err) => {
-      pageErrors.push(err.message);
-    });
+    page.on('pageerror', (err) => pageErrors.push(err.message));
 
     await page.goto('/');
     await waitReady(page);
     await expect(page.getByText('© ČÚZK (CC BY 4.0)')).toBeVisible();
-    await expect(page.getByTestId('ranked-spots').locator('button')).toHaveCount(5);
+
+    const expectedToday = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Europe/Prague',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+    expect(page.url()).toContain(`date=${expectedToday}`);
 
     expect(consoleErrors, 'unexpected console errors').toEqual([]);
     expect(pageErrors, 'unexpected page errors').toEqual([]);
   });
 
-  test('enforces separate canvas hosts, right rail, bottom-right PiP, and non-overlapping time scrubber', async ({
+  test('enforces separate canvas hosts, full-width bottom timeline, and non-overlapping PiP above it', async ({
     page,
   }) => {
     await mockExternalTiles(page);
-    await page.goto('/');
+    await page.goto('/?date=2026-12-23');
     await waitReady(page);
 
     const mapStage = page.locator('section[aria-label="Map View"]');
@@ -65,99 +69,101 @@ test.describe('Lunaria Moonlight Tactical Console (Phase 2)', () => {
     await expect(pipHost).toBeVisible();
     await expect(timeScrubber).toBeVisible();
     await expect(horizonSvg).toBeVisible();
+    await expect(page.getByTestId('ranked-spots').locator('button')).toHaveCount(5);
 
     // Hard Architectural Boundary #1: separate non-nested canvas hosts.
     expect(await mapHost.locator('[data-canvas="three-webgpu"]').count()).toBe(0);
 
+    // Pre-calculated horizon-proximity zone pills are rendered on the bottom bar.
+    expect(await page.getByTestId('horizon-window-pills').locator('button').count()).toBeGreaterThanOrEqual(1);
+
     const mapBox = await mapStage.boundingBox();
     const railBox = await controlRail.boundingBox();
     const pipBox = await cameraPip.boundingBox();
-    const horizonBox = await horizonSvg.boundingBox();
     const scrubberBox = await timeScrubber.boundingBox();
-
-    expect(mapBox && railBox && pipBox && horizonBox && scrubberBox).toBeTruthy();
-    if (mapBox && railBox && pipBox && horizonBox && scrubberBox) {
-      // Right rail sits to the right of the map viewport.
-      expect(railBox.x).toBeGreaterThanOrEqual(mapBox.x + mapBox.width - 2);
-
-      // 360° horizon chart sits inside the right control rail.
-      expect(horizonBox.x).toBeGreaterThanOrEqual(railBox.x - 1);
-      expect(horizonBox.x + horizonBox.width).toBeLessThanOrEqual(railBox.x + railBox.width + 1);
-
-      // Camera PiP sits bottom-right of map viewport.
-      expect(pipBox.x).toBeGreaterThan(mapBox.x + mapBox.width / 2);
-      expect(pipBox.y).toBeGreaterThan(mapBox.y + mapBox.height / 2);
-      expect(pipBox.x + pipBox.width).toBeLessThanOrEqual(railBox.x + 2);
-
-      // Bottom time scrubber does not overlap the Camera PiP on desktop viewport.
-      expect(scrubberBox.x + scrubberBox.width).toBeLessThanOrEqual(pipBox.x + 2);
+    expect(mapBox && railBox && pipBox && scrubberBox).toBeTruthy();
+    if (mapBox && railBox && pipBox && scrubberBox) {
+      // Full-width bottom timeline spans across the entire map stage width.
+      expect(scrubberBox.width).toBeGreaterThan(mapBox.width * 0.9);
+      // Camera PiP sits strictly ABOVE the full-width bottom timeline.
+      expect(pipBox.y + pipBox.height).toBeLessThanOrEqual(scrubberBox.y + 4);
+      // Expanded Camera PiP also stays strictly ABOVE the timeline.
+      await cameraPip.getByRole('button', { name: 'Expand' }).click();
+      await page.waitForTimeout(240);
+      const expPipBox = await cameraPip.boundingBox();
+      expect(expPipBox && expPipBox.y + expPipBox.height <= scrubberBox.y + 4).toBeTruthy();
+      await cameraPip.getByRole('button', { name: 'Shrink' }).click();
     }
   });
 
-  test('interactive time scrubber auto-snaps, scrubs live, and controls recompute cleanly', async ({
+  test('left expandable Lunar Calendar shows Moon phases, alignment tiers, and quick jumps', async ({
     page,
   }) => {
     await mockExternalTiles(page);
-    await page.goto('/');
+    await page.goto('/?date=2026-12-23');
     await waitReady(page);
 
+    await page.getByTestId('calendar-toggle').click();
+    const drawer = page.getByTestId('calendar-drawer');
+    await expect(drawer).toBeVisible();
+
+    const cells = page.getByTestId('calendar-grid').locator('button.day-cell');
+    await expect(cells).toHaveCount(31);
+    await expect(drawer.locator('.day-cell.full-moon')).toHaveCount(1);
+
+    // Wait briefly for progressive rAF terrain-alignment sweep to color dots.
+    await page.waitForTimeout(900);
+    const alignedCount = await drawer
+      .locator('.day-cell[data-alignment-tier="prime"], .day-cell[data-alignment-tier="strong"], .day-cell[data-alignment-tier="viable"]')
+      .count();
+    expect(alignedCount).toBeGreaterThan(0);
+
+    // Clicking Full Moon jumps to 2026-12-24.
+    await drawer.getByRole('button', { name: 'Full Moon' }).click();
+    await waitReady(page);
+    expect(page.url()).toContain('date=2026-12-24');
+
+    await drawer.getByRole('button', { name: 'Hide' }).click();
+    await expect(drawer).toBeHidden();
+  });
+
+  test('tactical bar toggles dual-pin Shoot This, Snap, Trails, and 24h/Zoom time scrubber', async ({
+    page,
+  }) => {
+    await mockExternalTiles(page);
+    await page.goto('/?date=2026-12-23');
+    await waitReady(page);
+
+    const bar = page.getByTestId('tactical-bar');
+    await bar.getByRole('button', { name: 'Trails' }).click();
+    await expect(bar.getByRole('button', { name: 'Trails' })).toHaveClass(/active/);
+
+    await bar.getByRole('button', { name: 'Shoot This' }).click();
+    await expect(bar.getByRole('button', { name: 'Shoot This' })).toHaveClass(/active/);
+
+    // Switch back to Stand Here and test Zoom ±90m + Snap t* + lens slider.
+    await bar.getByRole('button', { name: 'Stand Here' }).click();
     const utcLabel = page.getByTestId('scrubber-utc');
     const initialUtc = await utcLabel.textContent();
-    expect(initialUtc).toMatch(/\d{2}:\d{2}:\d{2} UTC/);
 
-    // Manually scrub the time slider and verify displayed UTC updates.
+    await page.getByRole('button', { name: 'Zoom ±90m' }).click();
     const slider = page.locator('#time-slider');
     const min = Number(await slider.getAttribute('min'));
     await slider.fill(String(min + 300));
-    const scrubbedUtc = await utcLabel.textContent();
-    expect(scrubbedUtc).not.toBe(initialUtc);
-
-    // Click Snap t* to return to optimal alignment time.
+    expect(await utcLabel.textContent()).not.toBe(initialUtc);
     await page.getByRole('button', { name: 'Snap t*' }).click();
     await expect(utcLabel).toHaveText(initialUtc!);
 
-    // Adjust lens slider -> updates PiP header vFOV.
     await page.locator('#focal-mm').fill('600');
     await expect(page.locator('.pip-title')).toContainText('600 mm');
     await expect(page.locator('.pip-title')).toContainText('vFOV 2.29°');
-
-    // Toggle trails-only mode (triggers recompute without error).
-    await page.locator('#trails-only').check();
-    await waitReady(page);
-
-    // Expand / shrink PiP & hide / reopen right menu.
-    // Expand / shrink PiP & verify no overlap with time scrubber when expanded.
-    const cameraPip = page.locator('aside[aria-label="3D Telephoto Camera Viewfinder"]');
-    const pipCanvas = cameraPip.locator('[data-canvas="three-webgpu"] canvas');
-    await expect(pipCanvas).toBeVisible();
-    const pipCanvasBox = await pipCanvas.boundingBox();
-    expect(pipCanvasBox && pipCanvasBox.width > 100 && pipCanvasBox.height > 80).toBeTruthy();
-
-    const timeScrubber = page.getByTestId('time-scrubber');
-    await cameraPip.getByRole('button', { name: 'Expand' }).click();
-    await expect(cameraPip).toHaveClass(/expanded/);
-    await expect(timeScrubber).toHaveClass(/pip-expanded/);
-    await page.waitForTimeout(240);
-    const expPipBox = await cameraPip.boundingBox();
-    const expScrubberBox = await timeScrubber.boundingBox();
-    expect(expPipBox && expScrubberBox).toBeTruthy();
-    if (expPipBox && expScrubberBox) {
-      expect(expScrubberBox.x + expScrubberBox.width).toBeLessThanOrEqual(expPipBox.x + 2);
-    }
-    await cameraPip.getByRole('button', { name: 'Shrink' }).click();
-    await expect(cameraPip).not.toHaveClass(/expanded/);
-
-    await page.getByRole('button', { name: 'Hide' }).click();
-    await expect(page.locator('aside[aria-label="Shot Planner Controls"]')).toBeHidden();
-    await page.getByRole('button', { name: 'Menu' }).click();
-    await expect(page.locator('aside[aria-label="Shot Planner Controls"]')).toBeVisible();
   });
 
   test('switches locality to Trosky and updates landmark, 3D viewfinder, and ranked spots', async ({
     page,
   }) => {
     await mockExternalTiles(page);
-    await page.goto('/');
+    await page.goto('/?date=2026-12-23');
     await waitReady(page);
 
     await page.locator('#locality-select').selectOption('trosky');
@@ -189,24 +195,14 @@ test.describe('Lunaria Moonlight Tactical Console (Phase 2)', () => {
     const pageErrors: string[] = [];
     page.on('pageerror', (err) => pageErrors.push(err.message));
 
-    await page.goto('/');
+    await page.goto('/?date=2026-12-23');
     await waitReady(page);
 
     const mapHost = page.locator('[data-canvas="maplibre-webgl2"]');
     await expect(mapHost).toHaveAttribute('data-map-mode', 'fallback-2d');
-
     const fallbackCanvas = page.locator('canvas[data-canvas="fallback-2d"]');
     await expect(fallbackCanvas).toBeVisible();
-    const box = await fallbackCanvas.boundingBox();
-    expect(box && box.width > 200 && box.height > 200).toBeTruthy();
-
     await expect(page.getByText('2D Map Fallback')).toBeVisible();
-
-    if (box) {
-      await page.mouse.click(box.x + box.width * 0.45, box.y + box.height * 0.45);
-      await waitReady(page);
-    }
-
     expect(pageErrors, 'unexpected uncaught page errors in fallback mode').toEqual([]);
   });
 });

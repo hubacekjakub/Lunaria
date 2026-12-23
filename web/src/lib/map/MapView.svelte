@@ -9,7 +9,9 @@
     BoundsWgs84,
     CandidateSpot,
     HillshadeResult,
+    LandmarkCategory,
     LandmarkConfig,
+    TrailsGeoJson,
   } from '../compute/types';
   import { buildCuzkStyle, type BasemapKind } from './cuzk-styles';
   import MapFallback2D from './MapFallback2D.svelte';
@@ -23,13 +25,17 @@
     contourHeight: number;
     landmarks: LandmarkConfig[];
     activeLandmarkId: string;
+    customTargetLonLat: [number, number] | null;
     candidates: CandidateSpot[];
     selectedSpotIdx: number | null;
     camLonLat: [number, number] | null;
     bodyAzDeg: number | null;
     hFovDeg: number;
+    trailsGeoJson: TrailsGeoJson | null;
+    showTrails: boolean;
+    snapTether: [[number, number], [number, number]] | null;
     toLonLat: (e: number, n: number) => [number, number];
-    oncamclick: (lon: number, lat: number) => void;
+    oncamclick: (lon: number, lat: number, altKey: boolean) => void;
     onselectspot: (idx: number) => void;
     onselectlandmark: (id: string) => void;
   }
@@ -43,11 +49,15 @@
     contourHeight,
     landmarks,
     activeLandmarkId,
+    customTargetLonLat,
     candidates,
     selectedSpotIdx,
     camLonLat,
     bodyAzDeg,
     hFovDeg,
+    trailsGeoJson,
+    showTrails,
+    snapTether,
     toLonLat,
     oncamclick,
     onselectspot,
@@ -66,6 +76,15 @@
   const hillshadeCanvas = document.createElement('canvas');
   const contourCanvas = document.createElement('canvas');
 
+  const CATEGORY_GLYPH: Record<LandmarkCategory, string> = {
+    castle: '♜',
+    peak: '▲',
+    rock: '◆',
+    tower: '⌖',
+    cathedral: '✝',
+    custom: '◎',
+  };
+
   function paintCanvas(
     canvas: HTMLCanvasElement,
     rgba: Uint8ClampedArray,
@@ -78,8 +97,7 @@
     }
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-    const img = new ImageData(new Uint8ClampedArray(rgba), w, h);
-    ctx.putImageData(img, 0, 0);
+    ctx.putImageData(new ImageData(new Uint8ClampedArray(rgba), w, h), 0, 0);
   }
 
   function ensureOverlays(): void {
@@ -119,6 +137,32 @@
       });
     }
 
+    if (!map.getSource('lunaria-trails')) {
+      map.addSource('lunaria-trails', {
+        type: 'geojson',
+        data: trailsGeoJson ?? { type: 'FeatureCollection', features: [] },
+      });
+      map.addLayer({
+        id: 'lunaria-trails-casing',
+        type: 'line',
+        source: 'lunaria-trails',
+        layout: { visibility: showTrails ? 'visible' : 'none', 'line-join': 'round', 'line-cap': 'round' },
+        paint: { 'line-color': 'rgba(5, 8, 17, 0.78)', 'line-width': 3.4 },
+      });
+      map.addLayer({
+        id: 'lunaria-trails-line',
+        type: 'line',
+        source: 'lunaria-trails',
+        layout: { visibility: showTrails ? 'visible' : 'none', 'line-join': 'round', 'line-cap': 'round' },
+        paint: {
+          'line-color': '#34d399',
+          'line-width': 1.7,
+          'line-dasharray': [2.5, 1.5],
+          'line-opacity': 0.9,
+        },
+      });
+    }
+
     if (!map.getSource('lunaria-vectors')) {
       map.addSource('lunaria-vectors', {
         type: 'geojson',
@@ -154,15 +198,37 @@
         },
       });
       map.addLayer({
+        id: 'lunaria-snap-tether',
+        type: 'line',
+        source: 'lunaria-vectors',
+        filter: ['==', ['get', 'kind'], 'snap-tether'],
+        paint: {
+          'line-color': '#34d399',
+          'line-width': 2.2,
+          'line-dasharray': [1.5, 1.5],
+        },
+      });
+      map.addLayer({
         id: 'lunaria-candidates',
         type: 'circle',
         source: 'lunaria-vectors',
         filter: ['==', ['get', 'kind'], 'candidate'],
         paint: {
-          'circle-radius': ['case', ['==', ['get', 'selected'], true], 7, 5],
+          'circle-radius': ['case', ['==', ['get', 'selected'], true], 7.5, 5.2],
           'circle-color': ['case', ['==', ['get', 'selected'], true], '#fef3c7', '#38bdf8'],
           'circle-stroke-color': '#050811',
           'circle-stroke-width': 1.5,
+        },
+      });
+      map.addLayer({
+        id: 'lunaria-landmarks-halo',
+        type: 'circle',
+        source: 'lunaria-vectors',
+        filter: ['==', ['get', 'kind'], 'landmark'],
+        paint: {
+          'circle-radius': ['case', ['==', ['get', 'active'], true], 14, 11],
+          'circle-color': ['case', ['==', ['get', 'active'], true], 'rgba(254, 243, 199, 0.16)', 'rgba(186, 230, 253, 0.10)'],
+          'circle-stroke-width': 0,
         },
       });
       map.addLayer({
@@ -171,10 +237,43 @@
         source: 'lunaria-vectors',
         filter: ['==', ['get', 'kind'], 'landmark'],
         paint: {
-          'circle-radius': ['case', ['==', ['get', 'active'], true], 8, 6],
+          'circle-radius': ['case', ['==', ['get', 'active'], true], 9.5, 7.5],
           'circle-color': '#0b1222',
           'circle-stroke-color': ['case', ['==', ['get', 'active'], true], '#fef3c7', '#bae6fd'],
-          'circle-stroke-width': 2.5,
+          'circle-stroke-width': 2.4,
+        },
+      });
+      map.addLayer({
+        id: 'lunaria-landmarks-glyph',
+        type: 'symbol',
+        source: 'lunaria-vectors',
+        filter: ['==', ['get', 'kind'], 'landmark'],
+        layout: {
+          'text-field': ['get', 'glyph'],
+          'text-size': 11,
+          'text-allow-overlap': true,
+          'text-ignore-placement': true,
+        },
+        paint: {
+          'text-color': ['case', ['==', ['get', 'active'], true], '#fef3c7', '#bae6fd'],
+        },
+      });
+      map.addLayer({
+        id: 'lunaria-landmarks-label',
+        type: 'symbol',
+        source: 'lunaria-vectors',
+        filter: ['==', ['get', 'kind'], 'landmark'],
+        layout: {
+          'text-field': ['get', 'label'],
+          'text-size': 11,
+          'text-offset': [0, 1.35],
+          'text-anchor': 'top',
+          'text-allow-overlap': true,
+        },
+        paint: {
+          'text-color': ['case', ['==', ['get', 'active'], true], '#fef3c7', '#e2e8f0'],
+          'text-halo-color': '#050811',
+          'text-halo-width': 1.6,
         },
       });
       map.addLayer({
@@ -206,10 +305,32 @@
     }> = [];
 
     for (const lm of landmarks) {
+      const cat = lm.category ?? 'castle';
+      const active = !customTargetLonLat && lm.id === activeLandmarkId;
       features.push({
         type: 'Feature',
-        properties: { kind: 'landmark', id: lm.id, active: lm.id === activeLandmarkId },
+        properties: {
+          kind: 'landmark',
+          id: lm.id,
+          label: lm.name,
+          glyph: CATEGORY_GLYPH[cat] ?? '♜',
+          active,
+        },
         geometry: { type: 'Point', coordinates: [lm.lon_deg, lm.lat_deg] },
+      });
+    }
+
+    if (customTargetLonLat) {
+      features.push({
+        type: 'Feature',
+        properties: {
+          kind: 'landmark',
+          id: '__custom__',
+          label: 'Custom Target',
+          glyph: CATEGORY_GLYPH.custom,
+          active: true,
+        },
+        geometry: { type: 'Point', coordinates: customTargetLonLat },
       });
     }
 
@@ -222,7 +343,21 @@
       });
     });
 
+    if (snapTether) {
+      features.push({
+        type: 'Feature',
+        properties: { kind: 'snap-tether' },
+        geometry: { type: 'LineString', coordinates: snapTether },
+      });
+    }
+
     const activeLm = landmarks.find((l) => l.id === activeLandmarkId);
+    const targetLL: [number, number] | null = customTargetLonLat
+      ? customTargetLonLat
+      : activeLm
+        ? [activeLm.lon_deg, activeLm.lat_deg]
+        : null;
+
     if (camLonLat) {
       features.push({
         type: 'Feature',
@@ -230,19 +365,15 @@
         geometry: { type: 'Point', coordinates: camLonLat },
       });
 
-      if (activeLm) {
+      if (targetLL) {
         features.push({
           type: 'Feature',
           properties: { kind: 'target-ray' },
-          geometry: {
-            type: 'LineString',
-            coordinates: [camLonLat, [activeLm.lon_deg, activeLm.lat_deg]],
-          },
+          geometry: { type: 'LineString', coordinates: [camLonLat, targetLL] },
         });
 
-        // Build telephoto view-cone polygon toward the active landmark.
-        const dLon = activeLm.lon_deg - camLonLat[0];
-        const dLat = activeLm.lat_deg - camLonLat[1];
+        const dLon = targetLL[0] - camLonLat[0];
+        const dLat = targetLL[1] - camLonLat[1];
         const cosLat = Math.cos((camLonLat[1] * Math.PI) / 180);
         const dx = dLon * cosLat;
         const dy = dLat;
@@ -266,11 +397,10 @@
         }
       }
 
-      // Live celestial azimuth ray from Camera Pin (moves as you scrub time slider).
       if (bodyAzDeg !== null) {
         const azRad = (bodyAzDeg * Math.PI) / 180;
         const cosLat = Math.cos((camLonLat[1] * Math.PI) / 180);
-        const rayDeg = 0.055; // ~6 km visual indicator
+        const rayDeg = 0.055;
         features.push({
           type: 'Feature',
           properties: { kind: 'body-ray' },
@@ -336,7 +466,7 @@
     map = m;
 
     m.on('error', () => {
-      // Suppress transient/offline external WMTS tile failures so E2E stays clean.
+      // Suppress transient/offline external WMTS tile failures.
     });
 
     m.on('webglcontextlost', () => {
@@ -380,8 +510,9 @@
     });
 
     m.on('click', (ev) => {
+      const altKey = Boolean(ev.originalEvent?.altKey);
       const candHits = m.queryRenderedFeatures(ev.point, { layers: ['lunaria-candidates'] });
-      if (candHits.length > 0) {
+      if (candHits.length > 0 && !altKey) {
         const idx = Number(candHits[0].properties?.idx);
         if (Number.isFinite(idx)) {
           onselectspot(idx);
@@ -391,12 +522,12 @@
       const lmHits = m.queryRenderedFeatures(ev.point, { layers: ['lunaria-landmarks'] });
       if (lmHits.length > 0) {
         const id = String(lmHits[0].properties?.id ?? '');
-        if (id) {
+        if (id && id !== '__custom__') {
           onselectlandmark(id);
           return;
         }
       }
-      oncamclick(ev.lngLat.lng, ev.lngLat.lat);
+      oncamclick(ev.lngLat.lng, ev.lngLat.lat, altKey);
     });
   });
 
@@ -420,7 +551,7 @@
       ctSrc?.setCoordinates?.(bounds.quad);
       const sw = bounds.quad[3];
       const ne = bounds.quad[1];
-      map.fitBounds([sw, ne], { padding: { top: 40, bottom: 90, left: 40, right: 320 }, duration: 0 });
+      map.fitBounds([sw, ne], { padding: { top: 64, bottom: 118, left: 60, right: 320 }, duration: 0 });
     }
   });
 
@@ -443,14 +574,26 @@
   });
 
   $effect(() => {
-    // Track reactive dependencies explicitly so MapLibre GeoJSON stays synced.
+    if (!map || !mapReady) return;
+    const src = map.getSource('lunaria-trails') as GeoJSONSource | undefined;
+    if (src) {
+      src.setData(trailsGeoJson ?? { type: 'FeatureCollection', features: [] });
+    }
+    const vis = showTrails ? 'visible' : 'none';
+    if (map.getLayer('lunaria-trails-line')) map.setLayoutProperty('lunaria-trails-line', 'visibility', vis);
+    if (map.getLayer('lunaria-trails-casing')) map.setLayoutProperty('lunaria-trails-casing', 'visibility', vis);
+  });
+
+  $effect(() => {
     void landmarks;
     void activeLandmarkId;
+    void customTargetLonLat;
     void candidates;
     void selectedSpotIdx;
     void camLonLat;
     void bodyAzDeg;
     void hFovDeg;
+    void snapTether;
     updateVectorFeatures();
   });
 
@@ -480,11 +623,15 @@
       {contourHeight}
       {landmarks}
       {activeLandmarkId}
+      {customTargetLonLat}
       {candidates}
       {selectedSpotIdx}
       {camLonLat}
       {bodyAzDeg}
       {hFovDeg}
+      {trailsGeoJson}
+      {showTrails}
+      {snapTether}
       {toLonLat}
       {oncamclick}
       {onselectspot}
