@@ -237,7 +237,7 @@
     status = 'loading';
     errorMsg = null;
     try {
-      const info = await engine.loadPack(`/packs/${slug}.v1.lpk`, 4);
+      const info = await engine.loadPack(`${import.meta.env.BASE_URL}packs/${slug}.v1.lpk`, 4);
       selectedSlug = slug;
       landmarks = info.metadata.landmarks;
       activeLandmarkId = info.metadata.landmarks[0]?.id ?? '';
