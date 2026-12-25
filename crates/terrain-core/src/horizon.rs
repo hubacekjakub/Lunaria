@@ -203,6 +203,9 @@ pub fn compute_horizon_naive(
     }
 }
 
+const INNER_PROBES: [f32; 6] = [30.0, 90.0, 270.0, 800.0, 2200.0, 4800.0];
+const OUTER_PROBES: [f32; 4] = [9000.0, 18000.0, 32000.0, 44000.0];
+
 /// Compute 360° horizon using hierarchical max-mip pyramid acceleration across both terrain tiers.
 pub fn compute_horizon_pyramid(
     pack: &LocalityPack,
@@ -240,6 +243,7 @@ pub fn compute_horizon_pyramid(
             inner_start,
             cfg.max_range_m,
             cfg.refraction_k,
+            &INNER_PROBES,
             &mut best_slope,
             &mut best_dist,
         );
@@ -258,6 +262,7 @@ pub fn compute_horizon_pyramid(
                     outer_start,
                     cfg.max_range_m,
                     cfg.refraction_k,
+                    &OUTER_PROBES,
                     &mut best_slope,
                     &mut best_dist,
                 );
@@ -331,6 +336,178 @@ pub fn line_of_sight_pyramid(
     )
 }
 
+/// Compute the minimum `target_clearance_radius_m` (up to `max_radius_m`) required for the
+/// observer→target ray to clear all intervening terrain/canopy.
+///
+/// Returns `None` if blocked outside `max_radius_m` from the target (or if minimum required
+/// clearance exceeds `max_radius_m`). Returns `Some(0.0)` when completely unobstructed.
+#[allow(clippy::too_many_arguments)]
+pub fn min_clearance_radius_pyramid(
+    pack: &LocalityPack,
+    from_e_m: f32,
+    from_n_m: f32,
+    from_z_m: f32,
+    to_e_m: f32,
+    to_n_m: f32,
+    to_z_m: f32,
+    refraction_k: f32,
+    include_canopy: bool,
+    max_radius_m: f32,
+) -> Option<f32> {
+    let de = to_e_m - from_e_m;
+    let dn = to_n_m - from_n_m;
+    let dist = (de * de + dn * dn).sqrt();
+    if dist <= 0.1 {
+        return Some(0.0);
+    }
+    let dx = de / dist;
+    let dy = dn / dist;
+    let hdr = &pack.inner.header;
+    let cell = hdr.cell_size_m;
+    let t_min = (2.0 * cell).min(dist * 0.5);
+    let t_outer_end = (dist - max_radius_m).max(t_min);
+    let target_slope = apparent_slope_f32(to_z_m, from_z_m, dist, refraction_k);
+    let pyr = if include_canopy {
+        &pack.inner.surface_pyramid
+    } else {
+        &pack.inner.bare_pyramid
+    };
+
+    if t_outer_end > t_min
+        && ray_blocked_pyramid(
+            hdr,
+            pyr,
+            from_e_m,
+            from_n_m,
+            from_z_m,
+            dx,
+            dy,
+            t_min,
+            t_outer_end,
+            target_slope,
+            refraction_k,
+        )
+    {
+        return None;
+    }
+
+    // Step level-0 cells strictly in `[t_outer_end .. dist]` using exact slab traversal
+    // matching `ray_blocked_pyramid`'s leaf test to find the farthest blocking cell entry.
+    let ray = RayInv::new(from_e_m, from_n_m, dx, dy);
+    let (grid_enter, grid_exit) = ray.intersect_aabb(
+        hdr.origin_e_m,
+        hdr.max_e_m(),
+        hdr.origin_n_m,
+        hdr.max_n_m(),
+    );
+    let t_end = grid_exit.min(dist);
+    let mut t = grid_enter.max(t_outer_end);
+    if t >= t_end {
+        return Some(0.0);
+    }
+
+    let inv_cell = 1.0 / cell;
+    let ox_c = (from_e_m - hdr.origin_e_m) * inv_cell;
+    let oy_c = (from_n_m - hdr.origin_n_m) * inv_cell;
+    let dx_c = dx * inv_cell;
+    let dy_c = dy * inv_cell;
+    let inv_dx_c = if ray.x_axis_parallel { 0.0 } else { cell / dx };
+    let inv_dy_c = if ray.y_axis_parallel { 0.0 } else { cell / dy };
+    let dx_pos = dx > 0.0;
+    let dy_pos = dy > 0.0;
+    let c_drop = (1.0 - refraction_k) / (2.0 * (EARTH_RADIUS_MEAN_M as f32));
+    let w = hdr.width as usize;
+    let w_f = hdr.width as f32;
+    let h_f = hdr.height as f32;
+    let level0 = pyr.level_slice(0);
+
+    let mut last_block_t: Option<f32> = None;
+
+    while t < t_end {
+        let eps = (cell * 1e-2).max(t * 1e-5);
+        let col_f = ox_c + t * dx_c;
+        let row_f = oy_c + t * dy_c;
+        if col_f < 0.0 || row_f < 0.0 || col_f >= w_f || row_f >= h_f {
+            break;
+        }
+        let col = (col_f as u32).min(hdr.width - 1);
+        let row = (row_f as u32).min(hdr.height - 1);
+
+        let tx = if ray.x_axis_parallel {
+            f32::INFINITY
+        } else {
+            let c_bound = if dx_pos { col + 1 } else { col };
+            (c_bound as f32 - ox_c) * inv_dx_c
+        };
+        let ty = if ray.y_axis_parallel {
+            f32::INFINITY
+        } else {
+            let r_bound = if dy_pos { row + 1 } else { row };
+            (r_bound as f32 - oy_c) * inv_dy_c
+        };
+        let t_next = tx.min(ty).min(t_end);
+        let z = level0[(row as usize) * w + (col as usize)];
+
+        if z != f32::NEG_INFINITY {
+            let d0 = t.max(0.01);
+            let d1 = t_next.max(d0);
+            let a = z - from_z_m;
+            let t_eval = (if a >= 0.0 { t } else { 0.5 * (d0 + d1) }).max(0.01);
+            if a / t_eval - c_drop * t_eval > target_slope {
+                last_block_t = Some(t);
+            }
+        }
+
+        t = (t_next + eps).max(t + eps);
+    }
+
+    match last_block_t {
+        None => Some(0.0),
+        Some(tb) => {
+            let min_r = (dist - tb).max(0.0);
+            if min_r <= max_radius_m {
+                Some(min_r)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Exported range-limited pyramid horizon marcher updating `(best_slope, best_dist)`.
+/// Returns the exit distance clipped to `t_limit`.
+#[allow(clippy::too_many_arguments)]
+pub fn march_horizon_range_pyramid(
+    hdr: &GridHeader,
+    pyr: &MaxMipPyramid,
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    dx: f32,
+    dy: f32,
+    t_start: f32,
+    t_limit: f32,
+    refraction_k: f32,
+    best_slope: &mut f32,
+    best_dist: &mut f32,
+) -> f32 {
+    march_horizon_pyramid(
+        hdr,
+        pyr,
+        ox,
+        oy,
+        oz,
+        dx,
+        dy,
+        t_start,
+        t_limit,
+        refraction_k,
+        &INNER_PROBES,
+        best_slope,
+        best_dist,
+    )
+}
+
 /// Compute sky angular clearance margin (`body_alt_rad - max_blocking_ridge_rad`) along `az_rad`.
 /// Positive values mean the ray clears terrain and canopy across both inner and outer rings.
 #[allow(clippy::too_many_arguments)]
@@ -366,6 +543,7 @@ pub fn sky_clearance_rad_pyramid(
         start_offset_m.max(2.0 * pack.inner.header.cell_size_m),
         max_range_m,
         refraction_k,
+        &INNER_PROBES,
         &mut best_slope,
         &mut best_dist,
     );
@@ -384,6 +562,7 @@ pub fn sky_clearance_rad_pyramid(
                 outer_start,
                 max_range_m,
                 refraction_k,
+                &OUTER_PROBES,
                 &mut best_slope,
                 &mut best_dist,
             );
@@ -403,8 +582,6 @@ pub fn sky_clearance_rad_pyramid(
 struct RayInv {
     ox: f32,
     oy: f32,
-    dx: f32,
-    dy: f32,
     inv_dx: f32,
     inv_dy: f32,
     x_axis_parallel: bool,
@@ -419,32 +596,11 @@ impl RayInv {
         Self {
             ox,
             oy,
-            dx,
-            dy,
             inv_dx: if x_axis_parallel { 0.0 } else { 1.0 / dx },
             inv_dy: if y_axis_parallel { 0.0 } else { 1.0 / dy },
             x_axis_parallel,
             y_axis_parallel,
         }
-    }
-
-    #[inline]
-    fn exit_t(&self, min_x: f32, max_x: f32, min_y: f32, max_y: f32) -> f32 {
-        let tx = if self.x_axis_parallel {
-            f32::INFINITY
-        } else if self.dx > 0.0 {
-            (max_x - self.ox) * self.inv_dx
-        } else {
-            (min_x - self.ox) * self.inv_dx
-        };
-        let ty = if self.y_axis_parallel {
-            f32::INFINITY
-        } else if self.dy > 0.0 {
-            (max_y - self.oy) * self.inv_dy
-        } else {
-            (min_y - self.oy) * self.inv_dy
-        };
-        tx.min(ty)
     }
 
     #[inline]
@@ -489,6 +645,7 @@ fn march_horizon_pyramid(
     t_start: f32,
     t_limit: f32,
     refraction_k: f32,
+    probes: &[f32],
     best_slope: &mut f32,
     best_dist: &mut f32,
 ) -> f32 {
@@ -500,23 +657,70 @@ fn march_horizon_pyramid(
         hdr.max_n_m(),
     );
     let t_end = grid_exit.min(t_limit);
-    let mut t = grid_enter.max(t_start);
+    let t_start_clamped = grid_enter.max(t_start);
+    let mut t = t_start_clamped;
     if t >= t_end {
         return t_start;
     }
 
     let cell = hdr.cell_size_m;
     let inv_cell = 1.0 / cell;
+    let ox_c = (ox - hdr.origin_e_m) * inv_cell;
+    let oy_c = (oy - hdr.origin_n_m) * inv_cell;
+    let dx_c = dx * inv_cell;
+    let dy_c = dy * inv_cell;
+    let inv_dx_c = if ray.x_axis_parallel { 0.0 } else { cell / dx };
+    let inv_dy_c = if ray.y_axis_parallel { 0.0 } else { cell / dy };
+    let dx_pos = dx > 0.0;
+    let dy_pos = dy > 0.0;
     let c_drop = (1.0 - refraction_k) / (2.0 * (EARTH_RADIUS_MEAN_M as f32));
-    let max_lvl = pyr.max_level().min(9);
-    let mut lvl = max_lvl;
+    let w = hdr.width as usize;
     let w_f = hdr.width as f32;
     let h_f = hdr.height as f32;
 
+    // Concave-safe geometric probe seeding: raises `best_slope` early using strict lower bounds
+    // so hierarchical traversal immediately prunes low interior terrain blocks.
+    if !probes.is_empty() {
+        let level0 = pyr.level_slice(0);
+        let lo_bound = t_start_clamped + 1.5 * cell;
+        let hi_bound = t_end - 1.5 * cell;
+        for &t_probe in probes {
+            if t_probe < lo_bound || t_probe > hi_bound {
+                continue;
+            }
+            let col_f = ox_c + t_probe * dx_c;
+            let row_f = oy_c + t_probe * dy_c;
+            if col_f < 0.0 || row_f < 0.0 || col_f >= w_f || row_f >= h_f {
+                continue;
+            }
+            let col = (col_f as usize).min(w - 1);
+            let row = (row_f as usize).min(hdr.height as usize - 1);
+            let z = level0[row * w + col];
+            if z <= -1e30 {
+                continue;
+            }
+            let a = z - oz;
+            let s = if a >= 0.0 {
+                a / t_probe - c_drop * t_probe
+            } else {
+                let t_lo = (t_probe - cell).max(0.01);
+                let t_hi = t_probe + cell;
+                (a / t_lo - c_drop * t_lo).min(a / t_hi - c_drop * t_hi)
+            };
+            if s > *best_slope {
+                *best_slope = s;
+                *best_dist = t_probe;
+            }
+        }
+    }
+
+    let max_lvl = pyr.max_level().min(9);
+    let mut lvl = 2usize.min(max_lvl);
+
     while t < t_end {
         let eps = (cell * 1e-2).max(t * 1e-5);
-        let col_f = (ox + t * dx - hdr.origin_e_m) * inv_cell;
-        let row_f = (oy + t * dy - hdr.origin_n_m) * inv_cell;
+        let col_f = ox_c + t * dx_c;
+        let row_f = oy_c + t * dy_c;
         if col_f < 0.0 || row_f < 0.0 || col_f >= w_f || row_f >= h_f {
             break;
         }
@@ -531,13 +735,19 @@ fn march_horizon_pyramid(
         let c1 = (c0 + span).min(hdr.width);
         let r1 = (r0 + span).min(hdr.height);
 
-        let b_exit = ray.exit_t(
-            hdr.origin_e_m + (c0 as f32) * cell,
-            hdr.origin_e_m + (c1 as f32) * cell,
-            hdr.origin_n_m + (r0 as f32) * cell,
-            hdr.origin_n_m + (r1 as f32) * cell,
-        );
-        let t_next = b_exit.min(t_end);
+        let tx = if ray.x_axis_parallel {
+            f32::INFINITY
+        } else {
+            let c_bound = if dx_pos { c1 } else { c0 };
+            (c_bound as f32 - ox_c) * inv_dx_c
+        };
+        let ty = if ray.y_axis_parallel {
+            f32::INFINITY
+        } else {
+            let r_bound = if dy_pos { r1 } else { r0 };
+            (r_bound as f32 - oy_c) * inv_dy_c
+        };
+        let t_next = tx.min(ty).min(t_end);
         let z_max = pyr.get(lvl, bx, by);
 
         let mut advance_and_promote = false;
@@ -549,9 +759,9 @@ fn march_horizon_pyramid(
             let a = z_max - oz;
             let mut ub = (a / d0 - c_drop * d0).max(a / d1 - c_drop * d1);
             if a < 0.0 && c_drop > 0.0 {
-                let d_crit = (-a / c_drop).sqrt();
-                if d_crit > d0 && d_crit < d1 {
-                    ub = ub.max(a / d_crit - c_drop * d_crit);
+                let neg_a = -a;
+                if neg_a > c_drop * d0 * d0 && neg_a < c_drop * d1 * d1 {
+                    ub = ub.max(-2.0 * (neg_a * c_drop).sqrt());
                 }
             }
 
@@ -574,15 +784,14 @@ fn march_horizon_pyramid(
         if advance_and_promote {
             let next_t = (t_next + eps).max(t + eps);
             t = next_t;
-            // Promote level whenever the ray exits across the current block's aligned parent boundary.
+            // O(1) bit-scan multi-level promotion across all newly crossed aligned boundaries.
             if lvl < max_lvl && t < t_end {
-                let nc = (((ox + t * dx - hdr.origin_e_m) * inv_cell).max(0.0) as u32)
-                    .min(hdr.width - 1);
-                let nr = (((oy + t * dy - hdr.origin_n_m) * inv_cell).max(0.0) as u32)
-                    .min(hdr.height - 1);
-                if (nc >> (lvl + 1)) != (col >> (lvl + 1)) || (nr >> (lvl + 1)) != (row >> (lvl + 1))
-                {
-                    lvl += 1;
+                let nc = ((ox_c + t * dx_c).max(0.0) as u32).min(hdr.width - 1);
+                let nr = ((oy_c + t * dy_c).max(0.0) as u32).min(hdr.height - 1);
+                let diff = (nc ^ col) | (nr ^ row);
+                if diff != 0 {
+                    let top = (31 - diff.leading_zeros()) as usize;
+                    lvl = lvl.max(top).min(max_lvl);
                 }
             }
         }
@@ -620,16 +829,24 @@ fn ray_blocked_pyramid(
 
     let cell = hdr.cell_size_m;
     let inv_cell = 1.0 / cell;
+    let ox_c = (ox - hdr.origin_e_m) * inv_cell;
+    let oy_c = (oy - hdr.origin_n_m) * inv_cell;
+    let dx_c = dx * inv_cell;
+    let dy_c = dy * inv_cell;
+    let inv_dx_c = if ray.x_axis_parallel { 0.0 } else { cell / dx };
+    let inv_dy_c = if ray.y_axis_parallel { 0.0 } else { cell / dy };
+    let dx_pos = dx > 0.0;
+    let dy_pos = dy > 0.0;
     let c_drop = (1.0 - refraction_k) / (2.0 * (EARTH_RADIUS_MEAN_M as f32));
     let max_lvl = pyr.max_level().min(9);
-    let mut lvl = max_lvl;
+    let mut lvl = 2usize.min(max_lvl);
     let w_f = hdr.width as f32;
     let h_f = hdr.height as f32;
 
     while t < t_end {
         let eps = (cell * 1e-2).max(t * 1e-5);
-        let col_f = (ox + t * dx - hdr.origin_e_m) * inv_cell;
-        let row_f = (oy + t * dy - hdr.origin_n_m) * inv_cell;
+        let col_f = ox_c + t * dx_c;
+        let row_f = oy_c + t * dy_c;
         if col_f < 0.0 || row_f < 0.0 || col_f >= w_f || row_f >= h_f {
             break;
         }
@@ -644,13 +861,19 @@ fn ray_blocked_pyramid(
         let c1 = (c0 + span).min(hdr.width);
         let r1 = (r0 + span).min(hdr.height);
 
-        let b_exit = ray.exit_t(
-            hdr.origin_e_m + (c0 as f32) * cell,
-            hdr.origin_e_m + (c1 as f32) * cell,
-            hdr.origin_n_m + (r0 as f32) * cell,
-            hdr.origin_n_m + (r1 as f32) * cell,
-        );
-        let t_next = b_exit.min(t_end);
+        let tx = if ray.x_axis_parallel {
+            f32::INFINITY
+        } else {
+            let c_bound = if dx_pos { c1 } else { c0 };
+            (c_bound as f32 - ox_c) * inv_dx_c
+        };
+        let ty = if ray.y_axis_parallel {
+            f32::INFINITY
+        } else {
+            let r_bound = if dy_pos { r1 } else { r0 };
+            (r_bound as f32 - oy_c) * inv_dy_c
+        };
+        let t_next = tx.min(ty).min(t_end);
         let z_max = pyr.get(lvl, bx, by);
 
         let mut advance_and_promote = false;
@@ -662,9 +885,9 @@ fn ray_blocked_pyramid(
             let a = z_max - oz;
             let mut ub = (a / d0 - c_drop * d0).max(a / d1 - c_drop * d1);
             if a < 0.0 && c_drop > 0.0 {
-                let d_crit = (-a / c_drop).sqrt();
-                if d_crit > d0 && d_crit < d1 {
-                    ub = ub.max(a / d_crit - c_drop * d_crit);
+                let neg_a = -a;
+                if neg_a > c_drop * d0 * d0 && neg_a < c_drop * d1 * d1 {
+                    ub = ub.max(-2.0 * (neg_a * c_drop).sqrt());
                 }
             }
 
@@ -684,13 +907,12 @@ fn ray_blocked_pyramid(
         if advance_and_promote {
             t = (t_next + eps).max(t + eps);
             if lvl < max_lvl && t < t_end {
-                let nc = (((ox + t * dx - hdr.origin_e_m) * inv_cell).max(0.0) as u32)
-                    .min(hdr.width - 1);
-                let nr = (((oy + t * dy - hdr.origin_n_m) * inv_cell).max(0.0) as u32)
-                    .min(hdr.height - 1);
-                if (nc >> (lvl + 1)) != (col >> (lvl + 1)) || (nr >> (lvl + 1)) != (row >> (lvl + 1))
-                {
-                    lvl += 1;
+                let nc = ((ox_c + t * dx_c).max(0.0) as u32).min(hdr.width - 1);
+                let nr = ((oy_c + t * dy_c).max(0.0) as u32).min(hdr.height - 1);
+                let diff = (nc ^ col) | (nr ^ row);
+                if diff != 0 {
+                    let top = (31 - diff.leading_zeros()) as usize;
+                    lvl = lvl.max(top).min(max_lvl);
                 }
             }
         }
@@ -778,5 +1000,49 @@ mod tests {
         let north_off = pyr_off.elevations_rad[0].to_degrees();
         assert!(north_on > 8.0, "canopy pillar missed: {north_on:.2}°");
         assert!(north_off < 0.5, "bare north should be flat: {north_off:.2}°");
+    }
+
+    #[test]
+    fn min_clearance_radius_predicts_line_of_sight_accurately() {
+        let pack = build_ridge_and_pillar();
+        let target_e = 2.5f32;
+        let target_n = 390.0f32;
+        let target_z = 105.0f32;
+        let max_r = 124.0f32;
+        let radii = [25.0f32, 65.0, 85.0, 110.0];
+
+        // Deterministic grid of observer points across open, pillar-occluded, and ridge-occluded regions.
+        let observers: &[(f32, f32)] = &[
+            (2.5, 0.0),     // blocked by canopy pillar at N=302.5 -> ~87.5 m from target
+            (2.5, 100.0),   // blocked by canopy pillar at N=302.5 -> ~87.5 m
+            (2.5, 250.0),   // blocked by canopy pillar right in front of target
+            (2.5, 340.0),   // past pillar -> clear (0.0)
+            (-120.0, 100.0), // diagonal clear
+            (180.0, 120.0),  // diagonal clear
+            (850.0, 0.0),    // blocked behind East ridge at (600, 0) -> blocked (>124m)
+            (700.0, 200.0),  // behind partial flank of East ridge
+            (0.0, -300.0),   // straight South looking through pillar
+            (-300.0, 390.0), // straight West clear
+            (300.0, 390.0),  // straight East clear
+            (2.5, 300.0),    // right next to pillar
+        ];
+
+        for &(oe, on) in observers {
+            let gz = pack.inner.sample_ground_z(oe, on).unwrap_or(100.0);
+            let oz = gz + 1.7;
+            let min_r = min_clearance_radius_pyramid(
+                &pack, oe, on, oz, target_e, target_n, target_z, 0.13, true, max_r,
+            );
+            for &r in &radii {
+                let exact = line_of_sight_pyramid(
+                    &pack, oe, on, oz, target_e, target_n, target_z, 0.13, true, r,
+                );
+                let predicted = min_r.is_some_and(|mr| mr <= r);
+                assert_eq!(
+                    predicted, exact,
+                    "obs=({oe},{on}) R={r}: min_r={min_r:?}, predicted={predicted}, exact={exact}"
+                );
+            }
+        }
     }
 }

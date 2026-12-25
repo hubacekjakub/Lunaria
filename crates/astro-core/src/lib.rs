@@ -12,7 +12,7 @@ pub use coords::{
 pub use ephemeris::{
     day_ephemeris_summary, extract_horizon_windows, find_next_major_moon_phase_utc_ms,
     moon_phase_at, sample_horizon_track, CelestialBody, DayEphemerisSummary, EphemerisProvider,
-    HorizonWindow, MoonPhaseInfo, ObserverGeo, SolarEphemerisProvider, TopocentricState,
-    TrackSample,
+    FastEphemerisWindow, HorizonWindow, MoonPhaseInfo, ObserverGeo, SolarEphemerisProvider,
+    TopocentricState, TrackSample,
 };
 pub use weather::{ClearSkyWeatherProvider, WeatherCondition, WeatherProvider};

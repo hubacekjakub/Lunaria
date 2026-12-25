@@ -9,8 +9,8 @@ Instant open/hide (`< 16 ms`) left calendar drawer with real `Europe/Prague` dat
 
 ![Lunaria Lunar Calendar, 24h horizon timeline, and 3D viewfinder scrubbing](docs/assets/lunaria-calendar-timeline.gif)
 
-### 2. 8 Czech Localities, KČT Trails, Ortofoto & Dual-Pin UX
-Toggleable KČT tourist trail overlay, `Stand Here` / `Shoot This` dual-pin placement with magnetic snapping, `70–600 mm` telephoto lens presets, and instant switching between `ZTM Topo` and `Ortofoto` across 8 committed Czech localities.
+### 2. 20 Czech Localities, KČT Trails, Ortofoto & Dual-Pin UX
+Toggleable KČT tourist trail overlay, `Stand Here` / `Shoot This` dual-pin placement with magnetic snapping, `70–600 mm` telephoto lens presets, and instant switching between `ZTM Topo` and `Ortofoto` across 20 committed Czech localities.
 
 ![Lunaria 8 localities, KČT trails, Ortofoto base map, and telephoto zoom](docs/assets/lunaria-localities-trails.gif)
 
@@ -65,46 +65,61 @@ flowchart LR
 
 ## Performance & Optimization
 
-### 1. Conservative Max-Mip Pyramid Ray-Marching (`cargo bench -p terrain-core --bench raymarch -- --quick`)
-| Benchmark (360° horizon, `R = 45 km`) | Naive Linear Stepping | Max-Mip Pyramid | Speedup |
+### 1. Acceleration Benchmarks (`cargo bench -p terrain-core --bench raymarch -- --quick`)
+| Workload | Baseline | Optimized | Speedup |
 |---|---:|---:|---:|
-| `horizon_360_flat_45km` | `4.24 ms` | **`2.58 ms`** | **1.64×** |
-| `horizon_360_palava_45km` | `10.35 ms` | **`9.33 ms`** | **1.11×** *(1.44× full-sample baseline)* |
+| `horizon_360_flat_45km/pyramid` | `2.75 ms` (`3.19 ms` naive) | **`1.33 ms`** | **2.1×** (**2.4×** vs naive) |
+| `horizon_360_palava_45km/pyramid` | `4.22 ms` (`3.36 ms` naive) | **`1.23 ms`** | **3.4×** (**2.7×** vs naive) |
+| `inverse_grid_palava_1200x1200` | `17.59 ms` (dynamic) | **`1.49 ms`** (precalc) | **11.8×** |
+| `calendar_31d_palava` (terrain) | `143.75 ms` (dynamic) | **`12.77 ms`** (precalc) | **11.3×** |
+| `calendar_31d_e2e_palava` (`stride=3` UI) | `2,143.5 ms` (exact + dynamic) | **`47.72 ms`** (`FastEphemerisWindow` + precalc) | **44.9×** |
 
 ### 2. Native Rust vs. WGSL Compute Parity (`NVIDIA GeForce RTX 4060`, Vulkan)
 | Kernel / Dataset | Metric | Max Residual | Limit |
 |---|---|---:|---:|
-| Synthetic `horizon_360` | Elevation delta | `0.000364°` | `≤ 0.02°` |
+| Synthetic `horizon_360` | Elevation delta | `0.000091°` | `≤ 0.02°` |
 | Synthetic `inverse_heatmap` | Score delta / mismatches | `0.000008` / `0` | `≤ 0.01` / `0` |
-| Pálava `horizon_360` (`45 km`) | Elevation delta | `0.000070°` | `≤ 0.02°` |
-| Pálava `inverse_heatmap` (`800` cells) | Score delta / mismatches | `0.000033` / `0` | `≤ 0.01` / `0` |
+| Pálava `horizon_360` (`45 km`) | Elevation delta | `0.000190°` | `≤ 0.02°` |
+| Pálava `inverse_heatmap` (`217` cells) | Score delta / mismatches | `0.000033` / `0` | `≤ 0.01` / `0` |
 
 ### 3. Live Browser Responsiveness (`https://hubacekjakub.github.io/Lunaria/`)
-- **Lunar Calendar open (first frame):** **`14.6 ms`** *(off-thread worker sweep + cached months)*
+- **Lunar Calendar open (first frame):** **`14.6 ms`** *(off-thread single-sweep worker + cached months)*
 - **Lunar Calendar hide (first frame):** **`8.4 ms`** *(immediate guard + in-flight cancellation)*
-- **WASM CPU Worker inverse solve (Pálava):** **`~288 ms`** off the main thread (`0` console/page errors)
+- **WebGPU PCIe readback:** **`~6.0 MB`** *(down from `17.28 MB` via `extract_candidates` GPU compaction)*
 
-### 4. Committed `.lpk` v1 Compact Locality Packs (ZigZag Row-Delta Q16 + `u8` Canopy + Zstd-19)
+### 4. Committed `.lpk` v1 Compact Locality Packs (2D Lorenzo/MED + Precalc `k15` + Zstd-22)
 | Pack | Size | Locality / Region |
 |---|---:|---|
-| `palava.v1.lpk` | **`1.30 MB`** | Pálava (`Hrad Děvičky`, `Děvín`) |
-| `prague.v1.lpk` | **`2.15 MB`** | Prague (`Vyšehrad`, `St. Vitus`) |
-| `trosky.v1.lpk` | **`2.08 MB`** | Český ráj (`Hrad Trosky`, outer horizon captures **Sněžka**) |
-| `landstejn.v1.lpk` | **`1.28 MB`** | Česká Kanada (`Hrad Landštejn`) |
-| `jested.v1.lpk` | **`2.14 MB`** | Liberec (`Ještěd`) |
-| `karlstejn.v1.lpk` | **`1.87 MB`** | Český kras (`Hrad Karlštejn`) |
-| `bezdez.v1.lpk` | **`1.89 MB`** | Máchův kraj (`Hrad Bezděz`) |
-| `brno.v1.lpk` | **`2.07 MB`** | Brno (`Špilberk`, `Petrov`) |
-| **Total (8 localities)** | **`14.78 MB`** | Down from `54.85 MB` for 4 packs (`-73%` total footprint) |
+| `palava.v1.lpk` | **`1.23 MiB`** | Pálava (`Hrad Děvičky`, `Děvín`) |
+| `prague.v1.lpk` | **`1.99 MiB`** | Prague (`Vyšehrad`, `St. Vitus`) |
+| `trosky.v1.lpk` | **`1.90 MiB`** | Český ráj (`Hrad Trosky`, outer horizon captures **Sněžka**) |
+| `landstejn.v1.lpk` | **`1.13 MiB`** | Česká Kanada (`Hrad Landštejn`) |
+| `jested.v1.lpk` | **`1.94 MiB`** | Liberec (`Ještěd`) |
+| `karlstejn.v1.lpk` | **`1.66 MiB`** | Český kras (`Hrad Karlštejn`) |
+| `bezdez.v1.lpk` | **`1.78 MiB`** | Máchův kraj (`Hrad Bezděz`, `Malý Bezděz`) |
+| `brno.v1.lpk` | **`1.90 MiB`** | Brno (`Špilberk`, `Petrov`) |
+| `snezka.v1.lpk` | **`1.28 MiB`** | Krkonoše (`Sněžka Summit`, 1,603 m) |
+| `praded.v1.lpk` | **`2.03 MiB`** | Jeseníky (`Praděd TV Tower`, 1,637.5 m) |
+| `lysahora.v1.lpk` | **`2.02 MiB`** | Beskydy (`Lysá hora Tower`) |
+| `radhost.v1.lpk` | **`2.02 MiB`** | Beskydy (`Radhošť Chapel`) |
+| `rip.v1.lpk` | **`1.44 MiB`** | Ústí (`Hora Říp — Rotunda sv. Jiří`) |
+| `hazmburk.v1.lpk` | **`1.35 MiB`** | Ústí (`Hrad Hazmburk`) |
+| `milesovka.v1.lpk` | **`1.75 MiB`** | České středohoří (`Milešovka Observatory`) |
+| `kuneticka.v1.lpk` | **`1.51 MiB`** | Pardubice (`Hrad Kunětická hora`) |
+| `hluboka.v1.lpk` | **`1.48 MiB`** | South Bohemia (`Zámek Hluboká`) |
+| `krumlov.v1.lpk` | **`1.67 MiB`** | South Bohemia (`Český Krumlov Tower`) |
+| `pernstyn.v1.lpk` | **`1.93 MiB`** | Vysočina (`Hrad Pernštejn`) |
+| `bouzov.v1.lpk` | **`1.74 MiB`** | Olomouc (`Hrad Bouzov`) |
+| **Total (20 localities, 24 landmarks)** | **`33.74 MiB`** | Includes 33.6 MB raw precalculated viewsheds compressed **53.9×** to `622.9 KB` |
 
 ### 5. Frontend Bundle Code Splitting (`vite build`)
-- App code chunk (`index.js`): **`179.36 kB`** (`58.47 kB` gzip)
-- App stylesheet (`index.css`): **`22.42 kB`** (`4.62 kB` gzip)
-- Dedicated compute worker (`wasm-worker.js`): **`17.58 kB`**
+- App code chunk (`index.js`): **`192.66 kB`** (`61.30 kB` gzip)
+- App stylesheet (`index.css`): **`23.20 kB`** (`4.72 kB` gzip)
+- Dedicated compute worker (`wasm-worker.js`): **`19.88 kB`**
 - Cacheable vendor chunks: `vendor-three` (`907.20 kB` / `246.31 kB` gzip), `vendor-maplibre` (`986.06 kB` / `261.22 kB` gzip)
-- Pure-Rust WASM binary (`terrain_wasm_bg.wasm`): **`815.04 kB`** (`482.28 kB` gzip)
+- Pure-Rust WASM binary (`terrain_wasm_bg.wasm`, `+simd128`): **`842.31 kB`** (`494.13 kB` gzip)
 
-See [`docs/VALIDATION.md`](docs/VALIDATION.md) for the full 24-vector ephemeris table and real-world Czech alignment results.
+See [`docs/VALIDATION.md`](docs/VALIDATION.md) for the full 24-vector ephemeris table, compression breakdown, and real-world Czech alignment results.
 
 ---
 
@@ -117,7 +132,7 @@ npm install
 npm run build:wasm
 npm run dev
 ```
-Open `http://localhost:5173`. All 8 `.lpk` locality packs and KČT trail GeoJSONs are committed under `web/public/`.
+Open `http://localhost:5173`. All 20 `.lpk` locality packs and KČT trail GeoJSONs are committed under `web/public/`.
 
 ### Single-Container Docker (Frontend + Optional `planner-api`)
 ```bash

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Offline lossless .lpk v1 re-compressor using Node's built-in libzstd (level 19).
+// Offline lossless .lpk v1 re-compressor using Node's built-in libzstd (level 22).
 // Produces standard Zstd frames decoded identically by pure-Rust `ruzstd` in native + WASM.
 
 import fs from 'node:fs';
@@ -8,8 +8,9 @@ import zlib from 'node:zlib';
 const MAGIC = Buffer.from('LUNARIA\0', 'ascii');
 const HEADER_BYTES = 128;
 const ENTRY_BYTES = 32;
+const COMP_NONE = 0;
 const COMP_ZSTD = 1;
-const LEVEL = Number(process.env.LPK_ZSTD_LEVEL || 19);
+const LEVEL = Number(process.env.LPK_ZSTD_LEVEL || 22);
 
 // Precompute IEEE 802.3 CRC32 table (matches `crc32fast::hash`).
 const CRC_TABLE = new Uint32Array(256);
@@ -91,6 +92,18 @@ function recompressFile(filePath) {
       });
       if (recompressed.length < chunk.length) {
         outChunk = recompressed;
+      }
+    } else if (comp === COMP_NONE && chunk.length > 256) {
+      const compressed = zlib.zstdCompressSync(chunk, {
+        params: {
+          [zlib.constants.ZSTD_c_compressionLevel]: LEVEL,
+          // Keep windowLog <= 20 (1 MB) so streaming WASM decoders use minimal RAM.
+          [zlib.constants.ZSTD_c_windowLog]: 20,
+        },
+      });
+      if (compressed.length < chunk.length) {
+        outChunk = compressed;
+        outComp = COMP_ZSTD;
       }
     }
 

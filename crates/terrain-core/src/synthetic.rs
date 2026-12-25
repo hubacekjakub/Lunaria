@@ -69,6 +69,7 @@ pub fn build_flat_curvature_plane() -> LocalityPack {
         },
         inner,
         outer: Some(outer),
+        precalc_landmarks: Vec::new(),
     }
 }
 
@@ -158,5 +159,6 @@ pub fn build_ridge_and_pillar() -> LocalityPack {
         },
         inner: InnerTerrain::new(hdr, dem, canopy, mask),
         outer: None,
+        precalc_landmarks: Vec::new(),
     }
 }

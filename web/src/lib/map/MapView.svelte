@@ -97,7 +97,11 @@
     }
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-    ctx.putImageData(new ImageData(new Uint8ClampedArray(rgba), w, h), 0, 0);
+    const view =
+      rgba.buffer instanceof ArrayBuffer
+        ? new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.byteLength)
+        : new Uint8ClampedArray(rgba);
+    ctx.putImageData(new ImageData(view, w, h), 0, 0);
   }
 
   function ensureOverlays(): void {

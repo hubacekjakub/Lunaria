@@ -7,6 +7,7 @@
     type LandmarkConfig,
     type TopocentricState,
   } from '../compute/types';
+  import { LOCALITIES } from '../localities';
   import { formatPragueTime } from '../time/czech-time';
   import type { BasemapKind } from '../map/cuzk-styles';
   import HorizonChart from './HorizonChart.svelte';
@@ -130,14 +131,9 @@
       value={selectedSlug}
       onchange={(e) => onlocalitychange((e.currentTarget as HTMLSelectElement).value)}
     >
-      <option value="palava">Pálava (Děvičky &amp; Děvín)</option>
-      <option value="prague">Prague (Vyšehrad &amp; Hradčany)</option>
-      <option value="trosky">Trosky (Český ráj)</option>
-      <option value="landstejn">Hrad Landštejn</option>
-      <option value="jested">Ještěd (Liberec)</option>
-      <option value="karlstejn">Hrad Karlštejn</option>
-      <option value="bezdez">Hrad Bezděz</option>
-      <option value="brno">Brno (Špilberk &amp; Petrov)</option>
+      {#each LOCALITIES as loc (loc.slug)}
+        <option value={loc.slug}>{loc.label}</option>
+      {/each}
     </select>
   </div>
 

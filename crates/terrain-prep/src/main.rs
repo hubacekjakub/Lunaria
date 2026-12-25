@@ -5,13 +5,18 @@ mod crs;
 mod cuzk;
 mod zabaged;
 
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 use astro_core::{sample_horizon_track, CelestialBody, GeoPoint, ObserverGeo, SolarEphemerisProvider};
 use clap::{Parser, Subcommand};
+use rayon::prelude::*;
 use terrain_core::{
     compute_horizon_pyramid, solve_inverse_grid, walk_mask, HorizonConfig, InverseParams,
-    LocalityCatalog, LocalityPack,
+    LocalityCatalog, LocalityPack, LpkWriteOptions,
 };
 
 #[derive(Debug, Parser)]
@@ -46,6 +51,11 @@ enum Command {
     },
     /// Inspect size, bounds, elevation range, canopy stats, and walkability coverage of an `.lpk`.
     Inspect { path: PathBuf },
+    /// Re-encode existing `.lpk` packs with 2D Lorenzo/MED compression and precalculated landmark viewsheds.
+    Optimize {
+        #[arg(long, default_value = "web/public/packs")]
+        packs_dir: PathBuf,
+    },
     /// Run a 360° horizon and single-day inverse candidate demo on a built `.lpk` pack.
     DemoHorizon {
         path: PathBuf,
@@ -80,6 +90,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some(Command::Inspect { path }) => {
             inspect_pack(&path)?;
+        }
+        Some(Command::Optimize { packs_dir }) => {
+            optimize_packs(&packs_dir)?;
         }
         Some(Command::DemoHorizon {
             path,
@@ -197,6 +210,179 @@ fn inspect_pack(path: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
             lm.id, lm.name, enu.east_m, enu.north_m, gz, lm.primitives.len()
         );
     }
+
+    println!("  precalc landmarks: {}", pack.precalc_landmarks.len());
+    for pre in &pack.precalc_landmarks {
+        println!(
+            "    * {:<12}: visible_cells={}, far_sky_slopes={}",
+            pre.landmark_id,
+            pre.visible_cells.len(),
+            pre.far_sky_slopes.len()
+        );
+    }
+    Ok(())
+}
+
+fn assert_f32_slice_bit_equal(label: &str, expected: &[f32], actual: &[f32]) -> Result<(), String> {
+    if expected.len() != actual.len() {
+        return Err(format!(
+            "{label}: length mismatch (expected {}, got {})",
+            expected.len(),
+            actual.len()
+        ));
+    }
+    for (idx, (&a, &b)) in expected.iter().zip(actual.iter()).enumerate() {
+        if a.is_nan() && b.is_nan() {
+            continue;
+        }
+        if a.to_bits() != b.to_bits() {
+            return Err(format!(
+                "{label}: bit mismatch at index {idx} (expected {a} [{:#010x}], got {b} [{:#010x}])",
+                a.to_bits(),
+                b.to_bits()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn optimize_packs(packs_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let mut paths: Vec<PathBuf> = fs::read_dir(packs_dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.ends_with(".v1.lpk"))
+                    .unwrap_or(false)
+        })
+        .collect();
+    paths.sort();
+
+    if paths.is_empty() {
+        return Err(format!("no *.v1.lpk files found in {}", packs_dir.display()).into());
+    }
+
+    println!(
+        "Optimizing {} .lpk v1 pack(s) in {} (2D Lorenzo/MED + precalc landmark viewsheds)...",
+        paths.len(),
+        packs_dir.display()
+    );
+
+    struct OptimizeStats {
+        slug: String,
+        orig_len: usize,
+        new_len: usize,
+        lm_count: usize,
+        total_vis_cells: usize,
+        elapsed_ms: u128,
+    }
+
+    let results: Vec<Result<OptimizeStats, String>> = paths
+        .par_iter()
+        .map(|path| -> Result<OptimizeStats, String> {
+            let t0 = Instant::now();
+            let bytes = fs::read(path).map_err(|e| format!("{}: read: {e}", path.display()))?;
+            let orig_len = bytes.len();
+
+            let mut pack = LocalityPack::from_bytes(&bytes)
+                .map_err(|e| format!("{}: decode: {e}", path.display()))?;
+
+            let orig_inner_dem = pack.inner.dem_m.clone();
+            let orig_inner_canopy = pack.inner.canopy_m.clone();
+            let orig_inner_walk = pack.inner.walk_mask.clone();
+            let orig_outer_dem = pack.outer.as_ref().map(|o| o.dem_m.clone());
+
+            pack.build_precalc_landmarks();
+            let lm_count = pack.precalc_landmarks.len();
+            let total_vis_cells: usize = pack
+                .precalc_landmarks
+                .iter()
+                .map(|lm| lm.visible_cells.len())
+                .sum();
+
+            let new_bytes = pack
+                .to_bytes(LpkWriteOptions::default())
+                .map_err(|e| format!("{}: encode: {e}", path.display()))?;
+            let new_len = new_bytes.len();
+
+            let decoded = LocalityPack::from_bytes(&new_bytes)
+                .map_err(|e| format!("{}: verify decode: {e}", path.display()))?;
+
+            assert_f32_slice_bit_equal("inner.dem_m", &orig_inner_dem, &decoded.inner.dem_m)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            assert_f32_slice_bit_equal(
+                "inner.canopy_m",
+                &orig_inner_canopy,
+                &decoded.inner.canopy_m,
+            )
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+            if decoded.inner.walk_mask != orig_inner_walk {
+                return Err(format!("{}: inner.walk_mask mismatch", path.display()));
+            }
+            match (&orig_outer_dem, &decoded.outer) {
+                (Some(expected), Some(actual)) => {
+                    assert_f32_slice_bit_equal("outer.dem_m", expected, &actual.dem_m)
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                }
+                (None, None) => {}
+                _ => {
+                    return Err(format!("{}: outer ring presence mismatch", path.display()));
+                }
+            }
+            if decoded.precalc_landmarks.len() != pack.metadata.landmarks.len() {
+                return Err(format!(
+                    "{}: precalc_landmarks len mismatch (expected {}, got {})",
+                    path.display(),
+                    pack.metadata.landmarks.len(),
+                    decoded.precalc_landmarks.len()
+                ));
+            }
+
+            let tmp_path = path.with_extension("lpk.tmp");
+            fs::write(&tmp_path, &new_bytes)
+                .map_err(|e| format!("{}: write tmp: {e}", path.display()))?;
+            fs::rename(&tmp_path, path)
+                .map_err(|e| format!("{}: rename tmp: {e}", path.display()))?;
+
+            let elapsed_ms = t0.elapsed().as_millis();
+            Ok(OptimizeStats {
+                slug: pack.slug,
+                orig_len,
+                new_len,
+                lm_count,
+                total_vis_cells,
+                elapsed_ms,
+            })
+        })
+        .collect();
+
+    let mut total_before = 0usize;
+    let mut total_after = 0usize;
+    for res in results {
+        let stats = res?;
+        total_before += stats.orig_len;
+        total_after += stats.new_len;
+        println!(
+            "  {:<10}: {:>7.1} KB ({:.2} MB) -> {:>7.1} KB ({:.2} MB) | {} landmark(s), {:>7} vis cells | {} ms",
+            stats.slug,
+            stats.orig_len as f64 / 1024.0,
+            stats.orig_len as f64 / (1024.0 * 1024.0),
+            stats.new_len as f64 / 1024.0,
+            stats.new_len as f64 / (1024.0 * 1024.0),
+            stats.lm_count,
+            stats.total_vis_cells,
+            stats.elapsed_ms
+        );
+    }
+
+    println!(
+        "TOTAL     : {} bytes ({:.2} MB) -> {} bytes ({:.2} MB)",
+        total_before,
+        total_before as f64 / (1024.0 * 1024.0),
+        total_after,
+        total_after as f64 / (1024.0 * 1024.0)
+    );
     Ok(())
 }
 

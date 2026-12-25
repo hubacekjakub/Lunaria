@@ -327,3 +327,390 @@ primitives = [
   { kind = "wall", e_m = 0.0, n_m = 0.0, base_z_offset_m = 0.0, width_m = 110.0, depth_m = 58.0, height_m = 18.0, yaw_deg = 70.0 },
   { kind = "box", e_m = 0.0, n_m = 0.0, base_z_offset_m = 18.0, width_m = 14.0, depth_m = 14.0, height_m = 15.0, yaw_deg = 70.0 },
 ]
+
+[[localities]]
+slug = "snezka"
+name = "Sněžka (Krkonoše)"
+region = "Hradec Králové"
+phase = 6
+origin_lat_deg = 50.7359
+origin_lon_deg = 15.7402
+origin_elev_m = 1603.0
+geoid_undulation_m = 45.1
+inner_size_m = 12000.0
+inner_cell_m = 10.0
+outer_radius_m = 50000.0
+outer_cell_m = 100.0
+max_canopy_cap_m = 120.0
+description = "Highest Czech peak (1,603 m) with the saucer observatory, St. Lawrence Rotunda, and dramatic alpine ridge horizons."
+
+[[localities.landmarks]]
+id = "snezka"
+name = "Sněžka Summit"
+category = "peak"
+lat_deg = 50.7359
+lon_deg = 15.7402
+base_elev_m = 1600.0
+top_elev_m = 1620.0
+default_min_dist_m = 1500.0
+default_max_dist_m = 5800.0
+primitives = [
+  { kind = "cylinder", e_m = 12.0, n_m = 6.0, base_z_offset_m = 0.0, width_m = 26.0, depth_m = 26.0, height_m = 12.0, yaw_deg = 0.0 },
+  { kind = "cylinder", e_m = 12.0, n_m = 6.0, base_z_offset_m = 12.0, width_m = 16.0, depth_m = 16.0, height_m = 8.0, yaw_deg = 0.0 },
+  { kind = "cylinder", e_m = -18.0, n_m = -2.0, base_z_offset_m = 0.0, width_m = 10.0, depth_m = 10.0, height_m = 9.0, yaw_deg = 0.0 },
+  { kind = "cone", e_m = -18.0, n_m = -2.0, base_z_offset_m = 9.0, width_m = 10.5, depth_m = 10.5, height_m = 6.0, yaw_deg = 0.0 },
+  { kind = "box", e_m = -4.0, n_m = -10.0, base_z_offset_m = 0.0, width_m = 18.0, depth_m = 10.0, height_m = 8.0, yaw_deg = 15.0 },
+]
+
+[[localities]]
+slug = "praded"
+name = "Praděd (Jeseníky)"
+region = "Olomouc / Moravian-Silesian"
+phase = 6
+origin_lat_deg = 50.0830
+origin_lon_deg = 17.2309
+origin_elev_m = 1491.0
+geoid_undulation_m = 44.3
+inner_size_m = 12000.0
+inner_cell_m = 10.0
+outer_radius_m = 50000.0
+outer_cell_m = 100.0
+max_canopy_cap_m = 180.0
+description = "Highest artificial point in Czechia — 146.5 m transmitter tower atop the 1,491 m Hrubý Jeseník main ridge."
+
+[[localities.landmarks]]
+id = "praded"
+name = "Praděd TV Tower"
+category = "tower"
+lat_deg = 50.0830
+lon_deg = 17.2309
+base_elev_m = 1491.0
+top_elev_m = 1637.5
+default_min_dist_m = 1800.0
+default_max_dist_m = 6000.0
+primitives = [
+  { kind = "cylinder", e_m = 0.0, n_m = 0.0, base_z_offset_m = 0.0, width_m = 28.0, depth_m = 28.0, height_m = 16.0, yaw_deg = 0.0 },
+  { kind = "cone", e_m = 0.0, n_m = 0.0, base_z_offset_m = 16.0, width_m = 18.0, depth_m = 18.0, height_m = 62.0, yaw_deg = 0.0 },
+  { kind = "cylinder", e_m = 0.0, n_m = 0.0, base_z_offset_m = 70.0, width_m = 20.0, depth_m = 20.0, height_m = 10.0, yaw_deg = 0.0 },
+  { kind = "cylinder", e_m = 0.0, n_m = 0.0, base_z_offset_m = 80.0, width_m = 3.5, depth_m = 3.5, height_m = 66.5, yaw_deg = 0.0 },
+]
+
+[[localities]]
+slug = "lysahora"
+name = "Lysá hora (Beskydy)"
+region = "Moravian-Silesian"
+phase = 6
+origin_lat_deg = 49.5458
+origin_lon_deg = 18.4475
+origin_elev_m = 1323.0
+geoid_undulation_m = 43.4
+inner_size_m = 12000.0
+inner_cell_m = 10.0
+outer_radius_m = 50000.0
+outer_cell_m = 100.0
+max_canopy_cap_m = 140.0
+description = "Highest peak of the Moravian-Silesian Beskydy crowned by its iconic 78 m transmitter spire."
+
+[[localities.landmarks]]
+id = "lysahora"
+name = "Lysá hora Tower"
+category = "tower"
+lat_deg = 49.5458
+lon_deg = 18.4475
+base_elev_m = 1323.0
+top_elev_m = 1401.0
+default_min_dist_m = 1800.0
+default_max_dist_m = 5800.0
+primitives = [
+  { kind = "box", e_m = 0.0, n_m = 0.0, base_z_offset_m = 0.0, width_m = 22.0, depth_m = 16.0, height_m = 12.0, yaw_deg = 20.0 },
+  { kind = "cylinder", e_m = 0.0, n_m = 0.0, base_z_offset_m = 12.0, width_m = 7.0, depth_m = 7.0, height_m = 42.0, yaw_deg = 0.0 },
+  { kind = "cone", e_m = 0.0, n_m = 0.0, base_z_offset_m = 54.0, width_m = 6.0, depth_m = 6.0, height_m = 24.0, yaw_deg = 0.0 },
+]
+
+[[localities]]
+slug = "radhost"
+name = "Radhošť (Beskydy)"
+region = "Zlín / Moravian-Silesian"
+phase = 6
+origin_lat_deg = 49.4915
+origin_lon_deg = 18.2231
+origin_elev_m = 1129.0
+geoid_undulation_m = 43.5
+inner_size_m = 12000.0
+inner_cell_m = 10.0
+outer_radius_m = 45000.0
+outer_cell_m = 100.0
+max_canopy_cap_m = 120.0
+description = "Storied Beskydy ridge topped by the wooden Chapel of Sts. Cyril and Methodius."
+
+[[localities.landmarks]]
+id = "radhost"
+name = "Radhošť Chapel"
+category = "cathedral"
+lat_deg = 49.4915
+lon_deg = 18.2231
+base_elev_m = 1129.0
+top_elev_m = 1149.0
+default_min_dist_m = 1200.0
+default_max_dist_m = 5500.0
+primitives = [
+  { kind = "box", e_m = 0.0, n_m = 0.0, base_z_offset_m = 0.0, width_m = 11.0, depth_m = 22.0, height_m = 9.0, yaw_deg = 80.0 },
+  { kind = "box", e_m = -8.0, n_m = -1.5, base_z_offset_m = 0.0, width_m = 6.0, depth_m = 6.0, height_m = 13.0, yaw_deg = 80.0 },
+  { kind = "cone", e_m = -8.0, n_m = -1.5, base_z_offset_m = 13.0, width_m = 6.2, depth_m = 6.2, height_m = 7.0, yaw_deg = 0.0 },
+]
+
+[[localities]]
+slug = "rip"
+name = "Hora Říp (Rotunda)"
+region = "Ústí nad Labem"
+phase = 6
+origin_lat_deg = 50.3863
+origin_lon_deg = 14.2895
+origin_elev_m = 461.0
+geoid_undulation_m = 45.7
+inner_size_m = 12000.0
+inner_cell_m = 10.0
+outer_radius_m = 45000.0
+outer_cell_m = 100.0
+max_canopy_cap_m = 120.0
+description = "Isolated basaltic mesa rising over the flat Polabí plain crowned by the Romanesque Rotunda of St. George."
+
+[[localities.landmarks]]
+id = "rip"
+name = "Rotunda sv. Jiří"
+category = "cathedral"
+lat_deg = 50.3863
+lon_deg = 14.2895
+base_elev_m = 456.0
+top_elev_m = 472.0
+default_min_dist_m = 1200.0
+default_max_dist_m = 5600.0
+primitives = [
+  { kind = "cylinder", e_m = 0.0, n_m = 0.0, base_z_offset_m = 0.0, width_m = 8.5, depth_m = 8.5, height_m = 7.5, yaw_deg = 0.0 },
+  { kind = "cone", e_m = 0.0, n_m = 0.0, base_z_offset_m = 7.5, width_m = 9.0, depth_m = 9.0, height_m = 5.0, yaw_deg = 0.0 },
+  { kind = "cylinder", e_m = -5.5, n_m = 0.0, base_z_offset_m = 0.0, width_m = 4.2, depth_m = 4.2, height_m = 16.0, yaw_deg = 0.0 },
+]
+
+[[localities]]
+slug = "hazmburk"
+name = "Hrad Hazmburk"
+region = "Ústí nad Labem"
+phase = 6
+origin_lat_deg = 50.4342
+origin_lon_deg = 14.0146
+origin_elev_m = 418.0
+geoid_undulation_m = 45.9
+inner_size_m = 12000.0
+inner_cell_m = 10.0
+outer_radius_m = 45000.0
+outer_cell_m = 100.0
+max_canopy_cap_m = 120.0
+description = "Dramatic basalt ridge crowned by the contrasting Black and White towers above the Ohře basin."
+
+[[localities.landmarks]]
+id = "hazmburk"
+name = "Hrad Hazmburk"
+category = "castle"
+lat_deg = 50.4342
+lon_deg = 14.0146
+base_elev_m = 418.0
+top_elev_m = 444.0
+default_min_dist_m = 1200.0
+default_max_dist_m = 5600.0
+primitives = [
+  { kind = "cylinder", e_m = -28.0, n_m = -4.0, base_z_offset_m = 0.0, width_m = 9.0, depth_m = 9.0, height_m = 25.0, yaw_deg = 0.0 },
+  { kind = "wall", e_m = 0.0, n_m = 0.0, base_z_offset_m = 0.0, width_m = 62.0, depth_m = 14.0, height_m = 10.0, yaw_deg = 82.0 },
+  { kind = "box", e_m = 30.0, n_m = 4.0, base_z_offset_m = 0.0, width_m = 9.5, depth_m = 9.5, height_m = 26.0, yaw_deg = 82.0 },
+]
+
+[[localities]]
+slug = "milesovka"
+name = "Milešovka (České středohoří)"
+region = "Ústí nad Labem"
+phase = 6
+origin_lat_deg = 50.5551
+origin_lon_deg = 13.9314
+origin_elev_m = 837.0
+geoid_undulation_m = 45.9
+inner_size_m = 12000.0
+inner_cell_m = 10.0
+outer_radius_m = 45000.0
+outer_cell_m = 100.0
+max_canopy_cap_m = 120.0
+description = "Sharpest volcanic cone in České středohoří with the 1905 stone meteorological observatory."
+
+[[localities.landmarks]]
+id = "milesovka"
+name = "Milešovka Observatory"
+category = "peak"
+lat_deg = 50.5551
+lon_deg = 13.9314
+base_elev_m = 837.0
+top_elev_m = 856.0
+default_min_dist_m = 1500.0
+default_max_dist_m = 5800.0
+primitives = [
+  { kind = "box", e_m = 0.0, n_m = 0.0, base_z_offset_m = 0.0, width_m = 18.0, depth_m = 12.0, height_m = 9.0, yaw_deg = 35.0 },
+  { kind = "cylinder", e_m = 5.0, n_m = 3.0, base_z_offset_m = 0.0, width_m = 6.5, depth_m = 6.5, height_m = 19.0, yaw_deg = 0.0 },
+]
+
+[[localities]]
+slug = "kuneticka"
+name = "Kunětická hora"
+region = "Pardubice"
+phase = 6
+origin_lat_deg = 50.0800
+origin_lon_deg = 15.8128
+origin_elev_m = 307.0
+geoid_undulation_m = 45.0
+inner_size_m = 12000.0
+inner_cell_m = 10.0
+outer_radius_m = 45000.0
+outer_cell_m = 100.0
+max_canopy_cap_m = 120.0
+description = "Lone phonolite hill rising straight out of the flat Elbe plain with wide 360° sunrise and moonrise corridors."
+
+[[localities.landmarks]]
+id = "kuneticka"
+name = "Hrad Kunětická hora"
+category = "castle"
+lat_deg = 50.0800
+lon_deg = 15.8128
+base_elev_m = 305.0
+top_elev_m = 337.0
+default_min_dist_m = 1000.0
+default_max_dist_m = 5400.0
+primitives = [
+  { kind = "wall", e_m = 0.0, n_m = 0.0, base_z_offset_m = 0.0, width_m = 56.0, depth_m = 22.0, height_m = 14.0, yaw_deg = 65.0 },
+  { kind = "box", e_m = 8.0, n_m = 4.0, base_z_offset_m = 0.0, width_m = 24.0, depth_m = 16.0, height_m = 19.0, yaw_deg = 65.0 },
+  { kind = "cylinder", e_m = -12.0, n_m = -5.0, base_z_offset_m = 0.0, width_m = 10.5, depth_m = 10.5, height_m = 25.0, yaw_deg = 0.0 },
+  { kind = "cone", e_m = -12.0, n_m = -5.0, base_z_offset_m = 25.0, width_m = 11.0, depth_m = 11.0, height_m = 7.0, yaw_deg = 0.0 },
+]
+
+[[localities]]
+slug = "hluboka"
+name = "Zámek Hluboká"
+region = "South Bohemia"
+phase = 6
+origin_lat_deg = 49.0508
+origin_lon_deg = 14.4419
+origin_elev_m = 429.0
+geoid_undulation_m = 46.5
+inner_size_m = 12000.0
+inner_cell_m = 10.0
+outer_radius_m = 40000.0
+outer_cell_m = 100.0
+max_canopy_cap_m = 120.0
+description = "Neo-Gothic Tudor palace set above the Vltava river valley and South Bohemian fishponds."
+
+[[localities.landmarks]]
+id = "hluboka"
+name = "Zámek Hluboká"
+category = "castle"
+lat_deg = 49.0508
+lon_deg = 14.4419
+base_elev_m = 425.0
+top_elev_m = 477.0
+default_min_dist_m = 800.0
+default_max_dist_m = 4800.0
+primitives = [
+  { kind = "box", e_m = 0.0, n_m = 0.0, base_z_offset_m = 0.0, width_m = 68.0, depth_m = 48.0, height_m = 22.0, yaw_deg = 25.0 },
+  { kind = "box", e_m = -10.0, n_m = 14.0, base_z_offset_m = 0.0, width_m = 14.0, depth_m = 14.0, height_m = 52.0, yaw_deg = 25.0 },
+]
+
+[[localities]]
+slug = "krumlov"
+name = "Český Krumlov"
+region = "South Bohemia"
+phase = 6
+origin_lat_deg = 48.8129
+origin_lon_deg = 14.3146
+origin_elev_m = 497.0
+geoid_undulation_m = 46.6
+inner_size_m = 12000.0
+inner_cell_m = 10.0
+outer_radius_m = 40000.0
+outer_cell_m = 100.0
+max_canopy_cap_m = 120.0
+description = "UNESCO castle promontory overlooking the horseshoe bend of the Vltava with its iconic painted Renaissance tower."
+
+[[localities.landmarks]]
+id = "krumlov"
+name = "Zámecká věž Krumlov"
+category = "castle"
+lat_deg = 48.8129
+lon_deg = 14.3146
+base_elev_m = 492.0
+top_elev_m = 546.5
+default_min_dist_m = 600.0
+default_max_dist_m = 4200.0
+primitives = [
+  { kind = "wall", e_m = 0.0, n_m = 0.0, base_z_offset_m = 0.0, width_m = 92.0, depth_m = 24.0, height_m = 20.0, yaw_deg = 75.0 },
+  { kind = "cylinder", e_m = 18.0, n_m = 5.0, base_z_offset_m = 0.0, width_m = 12.0, depth_m = 12.0, height_m = 38.0, yaw_deg = 0.0 },
+  { kind = "cone", e_m = 18.0, n_m = 5.0, base_z_offset_m = 38.0, width_m = 11.5, depth_m = 11.5, height_m = 16.5, yaw_deg = 0.0 },
+]
+
+[[localities]]
+slug = "pernstyn"
+name = "Hrad Pernštejn"
+region = "South Moravia / Vysočina"
+phase = 6
+origin_lat_deg = 49.4508
+origin_lon_deg = 16.3183
+origin_elev_m = 430.0
+geoid_undulation_m = 45.0
+inner_size_m = 12000.0
+inner_cell_m = 10.0
+outer_radius_m = 40000.0
+outer_cell_m = 100.0
+max_canopy_cap_m = 120.0
+description = "Dramatic Gothic marble castle perched on a rocky spur above the Svratka valley."
+
+[[localities.landmarks]]
+id = "pernstyn"
+name = "Hrad Pernštejn"
+category = "castle"
+lat_deg = 49.4508
+lon_deg = 16.3183
+base_elev_m = 425.0
+top_elev_m = 472.0
+default_min_dist_m = 700.0
+default_max_dist_m = 4500.0
+primitives = [
+  { kind = "box", e_m = 0.0, n_m = 0.0, base_z_offset_m = 0.0, width_m = 36.0, depth_m = 54.0, height_m = 26.0, yaw_deg = 18.0 },
+  { kind = "cylinder", e_m = -6.0, n_m = 18.0, base_z_offset_m = 0.0, width_m = 10.5, depth_m = 10.5, height_m = 36.0, yaw_deg = 0.0 },
+  { kind = "cone", e_m = -6.0, n_m = 18.0, base_z_offset_m = 36.0, width_m = 11.0, depth_m = 11.0, height_m = 11.0, yaw_deg = 0.0 },
+]
+
+[[localities]]
+slug = "bouzov"
+name = "Hrad Bouzov"
+region = "Olomouc"
+phase = 6
+origin_lat_deg = 49.7042
+origin_lon_deg = 16.8931
+origin_elev_m = 425.0
+geoid_undulation_m = 44.6
+inner_size_m = 12000.0
+inner_cell_m = 10.0
+outer_radius_m = 40000.0
+outer_cell_m = 100.0
+max_canopy_cap_m = 120.0
+description = "Fairytale romantic castle dominating the rolling Drahanská vrchovina hills with a 58 m watchtower."
+
+[[localities.landmarks]]
+id = "bouzov"
+name = "Hrad Bouzov"
+category = "castle"
+lat_deg = 49.7042
+lon_deg = 16.8931
+base_elev_m = 420.0
+top_elev_m = 478.0
+default_min_dist_m = 800.0
+default_max_dist_m = 4800.0
+primitives = [
+  { kind = "wall", e_m = 0.0, n_m = 0.0, base_z_offset_m = 0.0, width_m = 68.0, depth_m = 44.0, height_m = 20.0, yaw_deg = 40.0 },
+  { kind = "box", e_m = 10.0, n_m = -6.0, base_z_offset_m = 0.0, width_m = 22.0, depth_m = 32.0, height_m = 28.0, yaw_deg = 40.0 },
+  { kind = "cylinder", e_m = -12.0, n_m = 10.0, base_z_offset_m = 0.0, width_m = 10.0, depth_m = 10.0, height_m = 40.0, yaw_deg = 0.0 },
+  { kind = "cone", e_m = -12.0, n_m = 10.0, base_z_offset_m = 40.0, width_m = 10.5, depth_m = 10.5, height_m = 18.0, yaw_deg = 0.0 },
+]

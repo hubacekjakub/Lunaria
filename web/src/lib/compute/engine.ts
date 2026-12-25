@@ -2,10 +2,10 @@
 // - ALL heavy WASM work runs inside a dedicated Web Worker (`wasm-worker.ts`), which
 //   owns the SOLE `LocalityEngine` instance (zero duplicate `.lpk` RAM on main thread).
 // - Offscreen WebGPU WGSL compute accelerates `solveInverse` and `horizon360` when available.
-// - Main thread keeps only tiny stateless WASM exports (`body_state_json`, `next_full_moon_utc_ms`)
+// - Main thread keeps only tiny stateless WASM exports (`body_state_vec`, `next_full_moon_utc_ms`)
 //   plus pure-TS GRS80 ENU math and `innerDem` for instant 60 fps time scrubbing & map clicks.
 
-import initWasm, { body_state_json, next_full_moon_utc_ms } from '../wasm-pkg/terrain_wasm.js';
+import initWasm, { body_state_vec, next_full_moon_utc_ms } from '../wasm-pkg/terrain_wasm.js';
 import {
   enuToWgs84 as geoEnuToWgs84,
   sampleGroundZFromGrid,
@@ -17,6 +17,7 @@ import type {
   CandidateSpot,
   ComputeBackend,
   DayAlignmentSummary,
+  DayEphemerisAndTrack,
   DayEphemerisSummary,
   EnuOrigin,
   HorizonProfile,
@@ -24,6 +25,7 @@ import type {
   InverseResult,
   LoadedLocalityInfo,
   MagneticSnapResult,
+  MonthCalendarSweep,
   PackMetadata,
   TargetPatchData,
   TopocentricState,
@@ -257,7 +259,7 @@ export class LunariaComputeEngine {
     return this.reqGrid().cellM;
   }
 
-  /** Fast stateless Moon topocentric evaluation (< 0.1 ms) for 60 fps time-slider scrubbing. */
+  /** Fast stateless Moon topocentric evaluation (< 0.05 ms, zero JSON) for 60 fps time-slider scrubbing. */
   bodyStateAt(
     utcUnixMs: number,
     latDeg: number,
@@ -265,7 +267,16 @@ export class LunariaComputeEngine {
     elevOrthoM: number
   ): TopocentricState {
     const geoid = this.origin?.geoid_undulation_m ?? 45.0;
-    return JSON.parse(body_state_json('moon', utcUnixMs, latDeg, lonDeg, elevOrthoM + geoid));
+    const v = body_state_vec('moon', utcUnixMs, latDeg, lonDeg, elevOrthoM + geoid);
+    return {
+      azimuth_rad: v[0],
+      alt_geometric_rad: v[1],
+      alt_refracted_rad: v[2],
+      semi_diam_rad: v[3],
+      distance_km: v[4],
+      illumination: v[5],
+      bright_limb_zenith_angle_rad: v[6],
+    };
   }
 
   findNextFullMoonUtcMs(fromUtcMs: number): number {
@@ -333,6 +344,50 @@ export class LunariaComputeEngine {
       altMinDeg,
       altMaxDeg,
       stepS,
+    });
+  }
+
+  async getDayEphemerisAndTrack(
+    dayStartUtcMs: number,
+    dayDurationS: number,
+    obsLatDeg: number,
+    obsLonDeg: number,
+    obsElevOrthoM: number,
+    altMinDeg: number,
+    altMaxDeg: number,
+    stepS = 60
+  ): Promise<DayEphemerisAndTrack> {
+    return this.callWorker<DayEphemerisAndTrack>('day_ephemeris_and_track', {
+      dayStartUtcMs,
+      dayDurationS,
+      obsLatDeg,
+      obsLonDeg,
+      obsElevOrthoM,
+      altMinDeg,
+      altMaxDeg,
+      stepS,
+    });
+  }
+
+  async getMonthCalendarSweep(
+    params: InverseParams | null,
+    dayStartsUtcMs: number[],
+    dayDurationsS: number[],
+    obsLatDeg: number,
+    obsLonDeg: number,
+    obsElevOrthoM: number,
+    altMinDeg: number,
+    altMaxDeg: number
+  ): Promise<MonthCalendarSweep> {
+    return this.callWorker<MonthCalendarSweep>('month_calendar_sweep', {
+      params,
+      dayStartsUtcMs,
+      dayDurationsS,
+      obsLatDeg,
+      obsLonDeg,
+      obsElevOrthoM,
+      altMinDeg,
+      altMaxDeg,
     });
   }
 
@@ -410,18 +465,18 @@ export class LunariaComputeEngine {
         });
         const skyClearances = new Float32Array(skyBuf);
         const gpuOut = await this.gpu.runInverse(params, track, skyClearances);
-        // Transfer `scores` and `bestTRelS` zero-copy to the worker for candidate ranking.
+        // Transfer only compacted GPU candidates (score >= 0.45) zero-copy to the worker.
         const topCandidates = await this.callWorker<CandidateSpot[]>(
-          'rank_candidates',
+          'rank_compact_candidates',
           {
             params,
-            scores: gpuOut.scores.buffer,
-            bestTRelS: gpuOut.bestTRelS.buffer,
+            outIndices: gpuOut.candIndices.buffer,
+            scores: gpuOut.candScores.buffer,
+            tRelS: gpuOut.candTRelS.buffer,
             outW: gpuOut.width,
-            outH: gpuOut.height,
             topK,
           },
-          [gpuOut.scores.buffer, gpuOut.bestTRelS.buffer]
+          [gpuOut.candIndices.buffer, gpuOut.candScores.buffer, gpuOut.candTRelS.buffer]
         );
         const dt = performance.now() - t0;
         return {

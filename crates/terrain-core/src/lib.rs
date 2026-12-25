@@ -5,13 +5,15 @@
 pub mod horizon;
 pub mod inverse;
 pub mod lpk;
+pub mod precalc;
 pub mod pyramid;
 pub mod synthetic;
 
 pub use horizon::{
     apparent_alt_rad_f32, apparent_slope_f32, compute_horizon_naive, compute_horizon_pyramid,
-    line_of_sight_pyramid, sky_clearance_rad_pyramid, upper_bound_apparent_alt_rad,
-    upper_bound_slope, HorizonConfig, HorizonProfile,
+    line_of_sight_pyramid, march_horizon_range_pyramid, min_clearance_radius_pyramid,
+    sky_clearance_rad_pyramid, upper_bound_apparent_alt_rad, upper_bound_slope, HorizonConfig,
+    HorizonProfile,
 };
 pub use inverse::{
     angular_diff_rad, snap_camera_to_walkable_trail, solve_inverse_grid, solve_reverse_ray_1d,
@@ -21,6 +23,10 @@ pub use inverse::{
 pub use lpk::{
     compression, section_kind, GridHeader, InnerTerrain, LocalityPack, LpkError, LpkHeader,
     LpkWriteOptions, OuterTerrain, PackMetadata, FLAG_HAS_OUTER_RING, FLAG_HAS_PREBUILT_MIPS,
+    FLAG_HAS_PRECALC_LANDMARKS,
+};
+pub use precalc::{
+    PrecalcLandmark, VisibleCellEntry, AZ_SECTOR_BINS, FAR_SKY_START_M, SKY_HORIZON_BINS,
 };
 pub use pyramid::{sample_bilinear, MaxMipPyramid, MipLevelMeta};
 
@@ -156,7 +162,11 @@ mod tests {
         let slugs: Vec<&str> = catalog.localities.iter().map(|l| l.slug.as_str()).collect();
         assert_eq!(
             slugs,
-            vec!["palava", "prague", "trosky", "landstejn", "jested", "karlstejn", "bezdez", "brno"]
+            vec![
+                "palava", "prague", "trosky", "landstejn", "jested", "karlstejn", "bezdez", "brno",
+                "snezka", "praded", "lysahora", "radhost", "rip", "hazmburk", "milesovka",
+                "kuneticka", "hluboka", "krumlov", "pernstyn", "bouzov"
+            ]
         );
         for loc in &catalog.localities {
             assert!(!loc.landmarks.is_empty(), "{} needs landmarks", loc.slug);

@@ -76,6 +76,90 @@ const EXPECTED_PACKS: &[ExpectedPack] = &[
         ],
         min_water_cells: 50,
     },
+    ExpectedPack {
+        slug: "snezka",
+        landmarks: &[
+            ExpectedLandmark { id: "snezka", min_ground_m: 1580.0, max_ground_m: 1625.0 },
+        ],
+        min_water_cells: 50,
+    },
+    ExpectedPack {
+        slug: "praded",
+        landmarks: &[
+            ExpectedLandmark { id: "praded", min_ground_m: 1470.0, max_ground_m: 1515.0 },
+        ],
+        min_water_cells: 50,
+    },
+    ExpectedPack {
+        slug: "lysahora",
+        landmarks: &[
+            ExpectedLandmark { id: "lysahora", min_ground_m: 1300.0, max_ground_m: 1345.0 },
+        ],
+        min_water_cells: 50,
+    },
+    ExpectedPack {
+        slug: "radhost",
+        landmarks: &[
+            ExpectedLandmark { id: "radhost", min_ground_m: 1105.0, max_ground_m: 1150.0 },
+        ],
+        min_water_cells: 50,
+    },
+    ExpectedPack {
+        slug: "rip",
+        landmarks: &[
+            ExpectedLandmark { id: "rip", min_ground_m: 435.0, max_ground_m: 480.0 },
+        ],
+        min_water_cells: 50,
+    },
+    ExpectedPack {
+        slug: "hazmburk",
+        landmarks: &[
+            ExpectedLandmark { id: "hazmburk", min_ground_m: 395.0, max_ground_m: 440.0 },
+        ],
+        min_water_cells: 50,
+    },
+    ExpectedPack {
+        slug: "milesovka",
+        landmarks: &[
+            ExpectedLandmark { id: "milesovka", min_ground_m: 810.0, max_ground_m: 855.0 },
+        ],
+        min_water_cells: 50,
+    },
+    ExpectedPack {
+        slug: "kuneticka",
+        landmarks: &[
+            ExpectedLandmark { id: "kuneticka", min_ground_m: 290.0, max_ground_m: 335.0 },
+        ],
+        min_water_cells: 50,
+    },
+    ExpectedPack {
+        slug: "hluboka",
+        landmarks: &[
+            ExpectedLandmark { id: "hluboka", min_ground_m: 410.0, max_ground_m: 460.0 },
+        ],
+        min_water_cells: 50,
+    },
+    ExpectedPack {
+        slug: "krumlov",
+        landmarks: &[
+            ExpectedLandmark { id: "krumlov", min_ground_m: 480.0, max_ground_m: 530.0 },
+        ],
+        min_water_cells: 50,
+    },
+    ExpectedPack {
+        slug: "pernstyn",
+        landmarks: &[
+            ExpectedLandmark { id: "pernstyn", min_ground_m: 405.0, max_ground_m: 455.0 },
+        ],
+        min_water_cells: 50,
+    },
+    ExpectedPack {
+        slug: "bouzov",
+        landmarks: &[
+            ExpectedLandmark { id: "bouzov", min_ground_m: 355.0, max_ground_m: 435.0 },
+        ],
+        min_water_cells: 50,
+    },
 ];
 
 #[test]

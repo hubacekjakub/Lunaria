@@ -16,6 +16,7 @@
     TrailsGeoJson,
     ViewfinderTerrainData,
   } from './lib/compute/types';
+  import { LOCALITY_NAMES, VALID_SLUGS } from './lib/localities';
   import { CUZK_ATTRIBUTION, type BasemapKind } from './lib/map/cuzk-styles';
   import MapView from './lib/map/MapView.svelte';
   import CalendarDrawer from './lib/ui/CalendarDrawer.svelte';
@@ -24,31 +25,9 @@
   import { czechDayBoundsUtc, parseDateStr, todayCzechDateStr } from './lib/time/czech-time';
   import CameraPip from './lib/viewfinder/CameraPip.svelte';
 
-  const VALID_SLUGS = new Set([
-    'palava',
-    'prague',
-    'trosky',
-    'landstejn',
-    'jested',
-    'karlstejn',
-    'bezdez',
-    'brno',
-  ]);
-
   const urlParams = new URLSearchParams(typeof window !== 'undefined' ? window.location.search : '');
   const initSlugParam = urlParams.get('locality');
   const initDateParam = urlParams.get('date');
-
-  const LOCALITY_NAMES: Record<string, string> = {
-    palava: 'Pálava',
-    prague: 'Prague',
-    trosky: 'Trosky',
-    landstejn: 'Hrad Landštejn',
-    jested: 'Ještěd',
-    karlstejn: 'Karlštejn',
-    bezdez: 'Bezděz',
-    brno: 'Brno',
-  };
 
   const engine = new LunariaComputeEngine();
 
@@ -116,6 +95,7 @@
   let inverseSeq = 0;
   let horizonSeq = 0;
   let clickSeq = 0;
+  let lastTargetPatchKey = '';
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 
   const pendingLabel = $derived(
@@ -269,20 +249,13 @@
     const seq = ++inverseSeq;
     computing = true;
     try {
-      const [patch, ephem, track] = await Promise.all([
-        engine.getTargetPatch(targetEnu.e, targetEnu.n, 640, 10),
-        engine.getDayEphemeris(
+      const patchKey = `${selectedSlug}|${targetEnu.e.toFixed(1)},${targetEnu.n.toFixed(1)}`;
+      const needPatch = !targetPatch || patchKey !== lastTargetPatchKey;
+      const [patch, dayData] = await Promise.all([
+        needPatch ? engine.getTargetPatch(targetEnu.e, targetEnu.n, 640, 10) : Promise.resolve(targetPatch),
+        engine.getDayEphemerisAndTrack(
           dayStartUtcMs,
           dayDurationS,
-          activeTargetGeo.lat_deg,
-          activeTargetGeo.lon_deg,
-          targetEnu.gz,
-          altMinDeg,
-          altMaxDeg,
-          120
-        ),
-        engine.buildHorizonTrack(
-          dayStartUtcMs,
           activeTargetGeo.lat_deg,
           activeTargetGeo.lon_deg,
           targetEnu.gz,
@@ -292,9 +265,13 @@
         ),
       ]);
       if (seq !== inverseSeq) return;
-      targetPatch = patch;
-      dayEphemeris = ephem;
-      activeTrack = track;
+      if (needPatch && patch) {
+        targetPatch = patch;
+        lastTargetPatchKey = patchKey;
+      }
+      dayEphemeris = dayData.summary;
+      activeTrack = dayData.track;
+      const track = dayData.track;
 
       const res = await engine.solveInverse(activeInverseParams, track, 5);
       if (seq !== inverseSeq) return;
@@ -492,6 +469,7 @@
       hillshade = info.hillshade;
       viewfinderTerrain = info.viewfinderTerrain;
       targetPatch = null;
+      lastTargetPatchKey = '';
       backend = info.backend;
       adapterName = info.adapterName;
       loadingLocality = null;
@@ -577,6 +555,8 @@
         engine.getMonthEphemeris(s, d, la, lo, el, amin, amax)}
       scoreDaysAlignment={(p, dn, s, d, la, lo, el, amin, amax) =>
         engine.scoreDaysAlignment(p, dn, s, d, la, lo, el, amin, amax)}
+      getMonthCalendarSweep={(p, s, d, la, lo, el, amin, amax) =>
+        engine.getMonthCalendarSweep(p, s, d, la, lo, el, amin, amax)}
       findNextFullMoonUtcMs={(ms) => engine.findNextFullMoonUtcMs(ms)}
       ontoggle={(v) => (calendarOpen = v)}
       ondatechange={(d) => {

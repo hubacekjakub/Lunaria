@@ -38,6 +38,16 @@ export interface DayAlignmentSummary {
   on_trail: boolean;
 }
 
+export interface DayEphemerisAndTrack {
+  summary: DayEphemerisSummary;
+  track: TrackSample[];
+}
+
+export interface MonthCalendarSweep {
+  ephemeris: DayEphemerisSummary[];
+  alignments: DayAlignmentSummary[];
+}
+
 export interface MagneticSnapResult {
   snapped: boolean;
   kind: 'tourist_trail' | 'path' | 'none';

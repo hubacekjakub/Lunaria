@@ -23,8 +23,8 @@ struct InverseUniforms {
     inner_cell_m: f32,
     inner_max_lvl: u32,
     track_len: u32,
-    _pad0: u32,
-    _pad1: u32,
+    roi_x_packed: u32,
+    roi_y_packed: u32,
     _pad2: u32,
 }
 
@@ -71,19 +71,23 @@ fn ray_blocked_inner(ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, t_start: f32, 
 
     let x_par = abs(dx) <= 1e-9;
     let y_par = abs(dy) <= 1e-9;
-    let inv_dx = select(1.0 / dx, 0.0, x_par);
-    let inv_dy = select(1.0 / dy, 0.0, y_par);
     let inv_cell = 1.0 / cell;
+    let ox_c = (ox - oe) * inv_cell;
+    let oy_c = (oy - on) * inv_cell;
+    let dx_c = dx * inv_cell;
+    let dy_c = dy * inv_cell;
+    let inv_dx_c = select(cell / dx, 0.0, x_par);
+    let inv_dy_c = select(cell / dy, 0.0, y_par);
     let c_drop = (1.0 - u.refraction_k) / (2.0 * EARTH_RADIUS_MEAN_M);
     let max_lvl = min(u.inner_max_lvl, 9u);
-    var lvl = max_lvl;
+    var lvl = min(2u, max_lvl);
 
     var guard = 0u;
     while (t < t_end && guard < 16384u) {
         guard += 1u;
         let eps = max(cell * 1e-2, t * 1e-5);
-        let col_f = (ox + t * dx - oe) * inv_cell;
-        let row_f = (oy + t * dy - on) * inv_cell;
+        let col_f = ox_c + t * dx_c;
+        let row_f = oy_c + t * dy_c;
         if (col_f < 0.0 || row_f < 0.0 || col_f >= f32(w) || row_f >= f32(h)) {
             break;
         }
@@ -98,9 +102,9 @@ fn ray_blocked_inner(ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, t_start: f32, 
         let r1 = min(r0 + span, h);
 
         let b_exit = ray_exit_t(
-            ox, oy, dx, dy, inv_dx, inv_dy, x_par, y_par,
-            oe + f32(c0) * cell, oe + f32(c1) * cell,
-            on + f32(r0) * cell, on + f32(r1) * cell,
+            ox_c, oy_c, dx_c, dy_c, inv_dx_c, inv_dy_c, x_par, y_par,
+            f32(c0), f32(c1),
+            f32(r0), f32(r1),
         );
         let t_next = min(b_exit, t_end);
         let lvl_meta = inner_meta[lvl];
@@ -115,9 +119,9 @@ fn ray_blocked_inner(ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, t_start: f32, 
             let a = z_max - oz;
             var ub = max(a / d0 - c_drop * d0, a / d1 - c_drop * d1);
             if (a < 0.0 && c_drop > 0.0) {
-                let d_crit = sqrt(-a / c_drop);
-                if (d_crit > d0 && d_crit < d1) {
-                    ub = max(ub, a / d_crit - c_drop * d_crit);
+                let neg_a = -a;
+                if (neg_a > c_drop * d0 * d0 && neg_a < c_drop * d1 * d1) {
+                    ub = max(ub, -2.0 * sqrt(neg_a * c_drop));
                 }
             }
             if (ub <= target_slope) {
@@ -136,11 +140,12 @@ fn ray_blocked_inner(ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, t_start: f32, 
         if (advance) {
             t = max(t_next + eps, t + eps);
             if (lvl < max_lvl && t < t_end) {
-                let nc = min(u32(max((ox + t * dx - oe) * inv_cell, 0.0)), w - 1u);
-                let nr = min(u32(max((oy + t * dy - on) * inv_cell, 0.0)), h - 1u);
-                let shift = lvl + 1u;
-                if ((nc >> shift) != (col >> shift) || (nr >> shift) != (row >> shift)) {
-                    lvl += 1u;
+                let nc = min(u32(max(ox_c + t * dx_c, 0.0)), w - 1u);
+                let nr = min(u32(max(oy_c + t * dy_c, 0.0)), h - 1u);
+                let diff = (nc ^ col) | (nr ^ row);
+                if (diff != 0u) {
+                    let top = 31u - countLeadingZeros(diff);
+                    lvl = min(max(lvl, top), max_lvl);
                 }
             }
         }
@@ -159,6 +164,17 @@ fn solve_inverse(@builtin(global_invocation_id) gid: vec3<u32>) {
     let out_idx = oy * u.out_w + ox;
     out_scores[out_idx] = 0.0;
     out_t_rel_s[out_idx] = -1.0;
+
+    if (u.roi_x_packed != 0u) {
+        let rx0 = u.roi_x_packed & 0xFFFFu;
+        let rx1 = u.roi_x_packed >> 16u;
+        if (ox < rx0 || ox >= rx1) { return; }
+    }
+    if (u.roi_y_packed != 0u) {
+        let ry0 = u.roi_y_packed & 0xFFFFu;
+        let ry1 = u.roi_y_packed >> 16u;
+        if (oy < ry0 || oy >= ry1) { return; }
+    }
 
     if (u.track_len == 0u) {
         return;
@@ -278,4 +294,36 @@ fn render_contours_rgba(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Flip Y for top-down HTML Canvas / MapLibre ImageSource orientation.
     let img_y = (u.out_h - 1u) - y;
     out_rgba[img_y * u.out_w + x] = moonlight_contour_rgba(s, sr, su);
+}
+
+struct GpuRawCandidate {
+    out_idx: u32,
+    best_ti: u32,
+    score: f32,
+    t_rel_s: f32,
+}
+
+@group(1) @binding(0) var<storage, read_write> cand_counter: atomic<u32>;
+@group(1) @binding(1) var<storage, read_write> cand_out: array<GpuRawCandidate>;
+
+@compute @workgroup_size(8, 8)
+fn extract_candidates(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let rx0 = select(0u, u.roi_x_packed & 0xFFFFu, u.roi_x_packed != 0u);
+    let rx1 = select(u.out_w, min(u.roi_x_packed >> 16u, u.out_w), u.roi_x_packed != 0u);
+    let ry0 = select(0u, u.roi_y_packed & 0xFFFFu, u.roi_y_packed != 0u);
+    let ry1 = select(u.out_h, min(u.roi_y_packed >> 16u, u.out_h), u.roi_y_packed != 0u);
+    let ox = rx0 + gid.x;
+    let oy = ry0 + gid.y;
+    if (ox >= rx1 || oy >= ry1) {
+        return;
+    }
+    let idx = oy * u.out_w + ox;
+    let s = out_scores[idx];
+    if (s < 0.45) {
+        return;
+    }
+    let slot = atomicAdd(&cand_counter, 1u);
+    if (slot < arrayLength(&cand_out)) {
+        cand_out[slot] = GpuRawCandidate(idx, 0u, s, out_t_rel_s[idx]);
+    }
 }

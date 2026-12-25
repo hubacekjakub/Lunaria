@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     horizon::{apparent_alt_rad_f32, line_of_sight_pyramid, sky_clearance_rad_pyramid},
     lpk::LocalityPack,
+    precalc::{az_to_sector, AZ_SECTOR_BINS},
     walk_mask,
 };
 
@@ -84,6 +85,8 @@ pub struct InverseGridResult {
     pub scores: Vec<f32>,
     /// Optimal elapsed timestamp `t_rel_s` per cell (`-1.0` if invalid).
     pub best_t_rel_s: Vec<f32>,
+    /// Inclusive pixel bounding box `[min_ox, min_oy, max_ox, max_oy]` where `score >= 0.25`.
+    pub dirty_rect: Option<[u32; 4]>,
     /// Ranked spatially deduplicated candidate pins.
     pub top_candidates: Vec<CandidateSpot>,
 }
@@ -111,19 +114,31 @@ pub fn solve_reverse_ray_1d(
     let (rdx, rdy) = rev_az.sin_cos();
     let step = (pack.inner.header.cell_size_m * (params.stride.max(1) as f32)).max(5.0);
 
+    let pre = pack.find_precalc_landmark(params);
+
     // Check target→sky clearance once for this timestamp.
-    let sky_clearance = sky_clearance_rad_pyramid(
-        pack,
-        params.target_e_m,
-        params.target_n_m,
-        params.target_z_m,
-        body_az_rad,
-        body_alt_rad,
-        params.refraction_k,
-        true,
-        params.target_clearance_radius_m,
-        params.sky_max_range_m,
-    );
+    let sky_clearance = if let Some(p) = pre {
+        p.sky_clearance_rad(
+            pack,
+            body_az_rad,
+            body_alt_rad,
+            params.target_clearance_radius_m,
+            params.sky_max_range_m,
+        )
+    } else {
+        sky_clearance_rad_pyramid(
+            pack,
+            params.target_e_m,
+            params.target_n_m,
+            params.target_z_m,
+            body_az_rad,
+            body_alt_rad,
+            params.refraction_k,
+            true,
+            params.target_clearance_radius_m,
+            params.sky_max_range_m,
+        )
+    };
     if sky_clearance < -0.01 {
         return Vec::new();
     }
@@ -139,20 +154,27 @@ pub fn solve_reverse_ray_1d(
                 let obs_z = ground_z + params.eye_height_m;
                 let target_alt = apparent_alt_rad_f32(params.target_z_m, obs_z, d, params.refraction_k);
                 let alt_err = (target_alt - body_alt_rad).abs();
-                if alt_err <= params.alt_tol_rad
-                    && line_of_sight_pyramid(
-                        pack,
-                        e,
-                        n,
-                        obs_z,
-                        params.target_e_m,
-                        params.target_n_m,
-                        params.target_z_m,
-                        params.refraction_k,
-                        true,
-                        params.target_clearance_radius_m,
-                    )
-                {
+                let los_ok = if alt_err <= params.alt_tol_rad {
+                    if let Some(p) = pre {
+                        p.is_cell_los_clear(pack, e, n, obs_z, params)
+                    } else {
+                        line_of_sight_pyramid(
+                            pack,
+                            e,
+                            n,
+                            obs_z,
+                            params.target_e_m,
+                            params.target_n_m,
+                            params.target_z_m,
+                            params.refraction_k,
+                            true,
+                            params.target_clearance_radius_m,
+                        )
+                    }
+                } else {
+                    false
+                };
+                if los_ok {
                     let score = compute_spot_score(
                         0.0,
                         alt_err,
@@ -186,6 +208,99 @@ pub fn solve_reverse_ray_1d(
     spots
 }
 
+/// Fast shortest angular separation for already-normalized azimuths `a, b ∈ [0, 2π)`.
+#[inline]
+fn angular_diff_norm_rad(a: f32, b: f32) -> f32 {
+    let d = (a - b).abs();
+    if d > std::f32::consts::PI {
+        std::f32::consts::TAU - d
+    } else {
+        d
+    }
+}
+
+struct TrackAzIndex {
+    bins: Vec<Vec<u16>>,
+    min_slope: Vec<f32>,
+    max_slope: Vec<f32>,
+    non_empty_bins: Vec<usize>,
+}
+
+impl TrackAzIndex {
+    fn build(
+        track: &[TrackSample],
+        sky_clearances: &[f32],
+        az_tol_rad: f32,
+        alt_tol_rad: f32,
+    ) -> Self {
+        let mut bins: Vec<Vec<u16>> = vec![Vec::new(); AZ_SECTOR_BINS];
+        let mut min_slope = vec![f32::INFINITY; AZ_SECTOR_BINS];
+        let mut max_slope = vec![f32::NEG_INFINITY; AZ_SECTOR_BINS];
+        let bin_width_rad = std::f32::consts::TAU / (AZ_SECTOR_BINS as f32);
+        let half_bins = (((az_tol_rad + 0.012) / bin_width_rad).ceil() as isize)
+            .clamp(0, (AZ_SECTOR_BINS / 2) as isize);
+
+        for (ti, sample) in track.iter().enumerate() {
+            if sky_clearances[ti] < -sample.semi_diam_rad {
+                continue;
+            }
+            let idx = ti as u16;
+            let s_lo = (sample.alt_rad - alt_tol_rad).max(-1.50).tan();
+            let s_hi = (sample.alt_rad + alt_tol_rad).min(1.50).tan();
+            let center = az_to_sector(sample.az_rad) as isize;
+            if half_bins >= (AZ_SECTOR_BINS / 2) as isize {
+                for b in 0..AZ_SECTOR_BINS {
+                    bins[b].push(idx);
+                    if s_lo < min_slope[b] {
+                        min_slope[b] = s_lo;
+                    }
+                    if s_hi > max_slope[b] {
+                        max_slope[b] = s_hi;
+                    }
+                }
+            } else {
+                for delta in -half_bins..=half_bins {
+                    let b = (center + delta).rem_euclid(AZ_SECTOR_BINS as isize) as usize;
+                    bins[b].push(idx);
+                    if s_lo < min_slope[b] {
+                        min_slope[b] = s_lo;
+                    }
+                    if s_hi > max_slope[b] {
+                        max_slope[b] = s_hi;
+                    }
+                }
+            }
+        }
+
+        let mut non_empty_bins = Vec::new();
+        for (b, vec) in bins.iter().enumerate() {
+            if !vec.is_empty() {
+                non_empty_bins.push(b);
+            }
+        }
+
+        Self {
+            bins,
+            min_slope,
+            max_slope,
+            non_empty_bins,
+        }
+    }
+}
+
+#[inline]
+fn update_dirty_rect(dirty_rect: &mut Option<[u32; 4]>, ox: u32, oy: u32) {
+    match dirty_rect {
+        None => *dirty_rect = Some([ox, oy, ox, oy]),
+        Some(r) => {
+            r[0] = r[0].min(ox);
+            r[1] = r[1].min(oy);
+            r[2] = r[2].max(ox);
+            r[3] = r[3].max(oy);
+        }
+    }
+}
+
 /// Phase 1/2 2D per-cell inverse projection solver over a single-day horizon track buffer.
 pub fn solve_inverse_grid(
     pack: &LocalityPack,
@@ -201,6 +316,7 @@ pub fn solve_inverse_grid(
 
     let mut scores = vec![0.0f32; out_w * out_h];
     let mut best_t_rel_s = vec![-1.0f32; out_w * out_h];
+    let mut dirty_rect: Option<[u32; 4]> = None;
     let mut candidates = Vec::new();
 
     if track.is_empty() {
@@ -212,133 +328,357 @@ pub fn solve_inverse_grid(
             cell_size_m: out_cell,
             scores,
             best_t_rel_s,
+            dirty_rect,
             top_candidates: candidates,
         };
     }
 
-    // Precompute target->sky clearance once per TrackSample (40..120 samples -> instant!).
+    let pre = pack.find_precalc_landmark(params);
+
+    // Precompute target->sky clearance once per TrackSample.
     let sky_clearances: Vec<f32> = track
         .iter()
         .map(|s| {
-            sky_clearance_rad_pyramid(
-                pack,
-                params.target_e_m,
-                params.target_n_m,
-                params.target_z_m,
-                s.az_rad,
-                s.alt_rad,
-                params.refraction_k,
-                true,
-                params.target_clearance_radius_m,
-                params.sky_max_range_m,
-            )
+            if let Some(p) = pre {
+                p.sky_clearance_rad(
+                    pack,
+                    s.az_rad,
+                    s.alt_rad,
+                    params.target_clearance_radius_m,
+                    params.sky_max_range_m,
+                )
+            } else {
+                sky_clearance_rad_pyramid(
+                    pack,
+                    params.target_e_m,
+                    params.target_n_m,
+                    params.target_z_m,
+                    s.az_rad,
+                    s.alt_rad,
+                    params.refraction_k,
+                    true,
+                    params.target_clearance_radius_m,
+                    params.sky_max_range_m,
+                )
+            }
         })
         .collect();
+
+    debug_assert!(track.len() <= u16::MAX as usize);
+    let track_index =
+        TrackAzIndex::build(track, &sky_clearances, params.az_tol_rad, params.alt_tol_rad);
+    if track_index.non_empty_bins.is_empty() {
+        return InverseGridResult {
+            width: out_w as u32,
+            height: out_h as u32,
+            origin_e_m: hdr.origin_e_m,
+            origin_n_m: hdr.origin_n_m,
+            cell_size_m: out_cell,
+            scores,
+            best_t_rel_s,
+            dirty_rect,
+            top_candidates: candidates,
+        };
+    }
 
     let min_d2 = params.min_dist_m * params.min_dist_m;
     let max_d2 = params.max_dist_m * params.max_dist_m;
     let iw = hdr.width as usize;
+    let ih = hdr.height as usize;
+    let inv_az_tol = 1.0 / params.az_tol_rad.max(1e-5);
+    let inv_alt_tol = 1.0 / params.alt_tol_rad.max(1e-5);
 
-    for oy in 0..out_h {
-        let row = (oy * stride).min(hdr.height as usize - 1);
-        let n = hdr.row_to_n(row);
-        let dn = params.target_n_m - n;
+    if let Some(pre) = pre {
+        // Precalculated fast path: visit ONLY visible cells inside active solar/lunar azimuth sectors.
+        let last_ox = out_w.saturating_sub(1);
+        let last_oy = out_h.saturating_sub(1);
+        let last_col = (last_ox * stride).min(iw.saturating_sub(1));
+        let last_row = (last_oy * stride).min(ih.saturating_sub(1));
 
-        for ox in 0..out_w {
-            let col = (ox * stride).min(iw - 1);
-            let idx_in = row * iw + col;
-            let mask = pack.inner.walk_mask[idx_in];
-            if !is_walkable(mask, params.trails_only) {
-                continue;
-            }
+        for &bin in &track_index.non_empty_bins {
+            let bin_tracks = &track_index.bins[bin];
+            let s_min = track_index.min_slope[bin];
+            let s_max = track_index.max_slope[bin];
+            for cell in pre.sector_cells(bin) {
+                let col = cell.col as usize;
+                let row = cell.row as usize;
+                let ox = if col % stride == 0 {
+                    col / stride
+                } else if col == last_col {
+                    last_ox
+                } else {
+                    continue;
+                };
+                let oy = if row % stride == 0 {
+                    row / stride
+                } else if row == last_row {
+                    last_oy
+                } else {
+                    continue;
+                };
 
-            let e = hdr.col_to_e(col);
-            let de = params.target_e_m - e;
-            let d2 = de * de + dn * dn;
-            if d2 < min_d2 || d2 > max_d2 {
-                continue;
-            }
-
-            let ground_z = pack.inner.dem_m[idx_in];
-            if !ground_z.is_finite() {
-                continue;
-            }
-
-            let d = d2.sqrt();
-            let obs_z = ground_z + params.eye_height_m;
-            let az = azimuth_rad(de as f64, dn as f64) as f32;
-            let target_alt = apparent_alt_rad_f32(params.target_z_m, obs_z, d, params.refraction_k);
-
-            // Cheap angular filter before touching the pyramid (~97–99% rejection rate).
-            let mut best_match: Option<(usize, f32, f32, f32)> = None;
-            for (ti, sample) in track.iter().enumerate() {
-                let sky_clr = sky_clearances[ti];
-                if sky_clr < -sample.semi_diam_rad {
+                let mask = cell.walk_mask;
+                if !is_walkable(mask, params.trails_only) {
                     continue;
                 }
-                let az_err = angular_diff_rad(az, sample.az_rad);
-                if az_err > params.az_tol_rad {
+
+                let e = hdr.col_to_e(col);
+                let n = hdr.row_to_n(row);
+                let de = params.target_e_m - e;
+                let dn = params.target_n_m - n;
+                let d2 = de * de + dn * dn;
+                if d2 < min_d2 || d2 > max_d2 {
                     continue;
                 }
-                let alt_err = (target_alt - sample.alt_rad).abs();
-                if alt_err > params.alt_tol_rad {
+
+                let ground_z = pack.inner.dem_m[row * iw + col];
+                if !ground_z.is_finite() {
                     continue;
                 }
-                let err_metric = (az_err / params.az_tol_rad).powi(2) + (alt_err / params.alt_tol_rad).powi(2);
-                if best_match.is_none() || best_match.is_some_and(|m| err_metric < m.3) {
-                    best_match = Some((ti, az_err, alt_err, err_metric));
+
+                let d = d2.sqrt();
+                let obs_z = ground_z + params.eye_height_m;
+                let target_slope = crate::horizon::apparent_slope_f32(
+                    params.target_z_m,
+                    obs_z,
+                    d,
+                    params.refraction_k,
+                );
+                if target_slope < s_min || target_slope > s_max {
+                    continue;
+                }
+
+                let az = azimuth_rad(de as f64, dn as f64) as f32;
+                let target_alt = target_slope.atan();
+
+                let mut best_match: Option<(usize, f32, f32, f32)> = None;
+                for &ti_u16 in bin_tracks {
+                    let ti = ti_u16 as usize;
+                    let sample = &track[ti];
+                    let az_err = angular_diff_norm_rad(az, sample.az_rad);
+                    if az_err > params.az_tol_rad {
+                        continue;
+                    }
+                    let alt_err = (target_alt - sample.alt_rad).abs();
+                    if alt_err > params.alt_tol_rad {
+                        continue;
+                    }
+                    let err_metric =
+                        (az_err * inv_az_tol).powi(2) + (alt_err * inv_alt_tol).powi(2);
+                    if best_match.is_none() || best_match.is_some_and(|m| err_metric < m.3) {
+                        best_match = Some((ti, az_err, alt_err, err_metric));
+                    }
+                }
+
+                let Some((best_ti, az_err, alt_err, _)) = best_match else {
+                    continue;
+                };
+
+                let min_r = (cell.min_clear_half_m as f32) * 0.5;
+                let clear = if (min_r - params.target_clearance_radius_m).abs() <= 0.6 {
+                    line_of_sight_pyramid(
+                        pack,
+                        e,
+                        n,
+                        obs_z,
+                        params.target_e_m,
+                        params.target_n_m,
+                        params.target_z_m,
+                        params.refraction_k,
+                        true,
+                        params.target_clearance_radius_m,
+                    )
+                } else {
+                    min_r <= params.target_clearance_radius_m
+                };
+                if !clear {
+                    continue;
+                }
+
+                let sky_clr = sky_clearances[best_ti];
+                let score = compute_spot_score(
+                    az_err,
+                    alt_err,
+                    params.az_tol_rad,
+                    params.alt_tol_rad,
+                    sky_clr,
+                    d,
+                    params.min_dist_m,
+                    params.max_dist_m,
+                    mask,
+                );
+                let out_idx = oy * out_w + ox;
+                scores[out_idx] = score;
+                best_t_rel_s[out_idx] = track[best_ti].t_rel_s;
+                if score >= 0.25 {
+                    update_dirty_rect(&mut dirty_rect, ox as u32, oy as u32);
+                }
+
+                if score >= 0.45 {
+                    candidates.push(CandidateSpot {
+                        e_m: e,
+                        n_m: n,
+                        ground_z_m: ground_z,
+                        dist_m: d,
+                        az_rad: az,
+                        target_alt_rad: target_alt,
+                        t_rel_s: track[best_ti].t_rel_s,
+                        sky_clearance_rad: sky_clr,
+                        score,
+                        walk_mask: mask,
+                    });
                 }
             }
+        }
+    } else {
+        // Dynamic custom-target fast path: crop tightly to target ± max_dist_m and use TrackAzIndex.
+        let stride_f = stride as f32;
+        let inv_cell = 1.0 / hdr.cell_size_m;
+        let oy_min = ((((params.target_n_m - params.max_dist_m - hdr.origin_n_m) * inv_cell)
+            / stride_f)
+            .floor()
+            .max(0.0) as usize)
+            .min(out_h);
+        let oy_max = ((((params.target_n_m + params.max_dist_m - hdr.origin_n_m) * inv_cell)
+            / stride_f)
+            .ceil()
+            .max(0.0) as usize)
+            .min(out_h);
+        let ox_min = ((((params.target_e_m - params.max_dist_m - hdr.origin_e_m) * inv_cell)
+            / stride_f)
+            .floor()
+            .max(0.0) as usize)
+            .min(out_w);
+        let ox_max = ((((params.target_e_m + params.max_dist_m - hdr.origin_e_m) * inv_cell)
+            / stride_f)
+            .ceil()
+            .max(0.0) as usize)
+            .min(out_w);
 
-            let Some((best_ti, az_err, alt_err, _)) = best_match else {
-                continue;
-            };
-
-            // Only surviving cells pay for the pyramid LOS ray-march.
-            if !line_of_sight_pyramid(
-                pack,
-                e,
-                n,
-                obs_z,
-                params.target_e_m,
-                params.target_n_m,
-                params.target_z_m,
-                params.refraction_k,
-                true,
-                params.target_clearance_radius_m,
-            ) {
+        for oy in oy_min..oy_max {
+            let row = (oy * stride).min(ih - 1);
+            let n = hdr.row_to_n(row);
+            let dn = params.target_n_m - n;
+            let dn2 = dn * dn;
+            if dn2 > max_d2 {
                 continue;
             }
 
-            let sky_clr = sky_clearances[best_ti];
-            let score = compute_spot_score(
-                az_err,
-                alt_err,
-                params.az_tol_rad,
-                params.alt_tol_rad,
-                sky_clr,
-                d,
-                params.min_dist_m,
-                params.max_dist_m,
-                mask,
-            );
-            let out_idx = oy * out_w + ox;
-            scores[out_idx] = score;
-            best_t_rel_s[out_idx] = track[best_ti].t_rel_s;
+            for ox in ox_min..ox_max {
+                let col = (ox * stride).min(iw - 1);
+                let idx_in = row * iw + col;
+                let mask = pack.inner.walk_mask[idx_in];
+                if !is_walkable(mask, params.trails_only) {
+                    continue;
+                }
 
-            if score >= 0.45 {
-                candidates.push(CandidateSpot {
-                    e_m: e,
-                    n_m: n,
-                    ground_z_m: ground_z,
-                    dist_m: d,
-                    az_rad: az,
-                    target_alt_rad: target_alt,
-                    t_rel_s: track[best_ti].t_rel_s,
-                    sky_clearance_rad: sky_clr,
-                    score,
-                    walk_mask: mask,
-                });
+                let e = hdr.col_to_e(col);
+                let de = params.target_e_m - e;
+                let d2 = de * de + dn2;
+                if d2 < min_d2 || d2 > max_d2 {
+                    continue;
+                }
+
+                let az = azimuth_rad(de as f64, dn as f64) as f32;
+                let bin = az_to_sector(az);
+                let bin_tracks = &track_index.bins[bin];
+                if bin_tracks.is_empty() {
+                    continue;
+                }
+
+                let ground_z = pack.inner.dem_m[idx_in];
+                if !ground_z.is_finite() {
+                    continue;
+                }
+
+                let d = d2.sqrt();
+                let obs_z = ground_z + params.eye_height_m;
+                let target_slope = crate::horizon::apparent_slope_f32(
+                    params.target_z_m,
+                    obs_z,
+                    d,
+                    params.refraction_k,
+                );
+                if target_slope < track_index.min_slope[bin]
+                    || target_slope > track_index.max_slope[bin]
+                {
+                    continue;
+                }
+                let target_alt = target_slope.atan();
+
+                // Cheap angular filter before touching the pyramid.
+                let mut best_match: Option<(usize, f32, f32, f32)> = None;
+                for &ti_u16 in bin_tracks {
+                    let ti = ti_u16 as usize;
+                    let sample = &track[ti];
+                    let az_err = angular_diff_norm_rad(az, sample.az_rad);
+                    if az_err > params.az_tol_rad {
+                        continue;
+                    }
+                    let alt_err = (target_alt - sample.alt_rad).abs();
+                    if alt_err > params.alt_tol_rad {
+                        continue;
+                    }
+                    let err_metric =
+                        (az_err * inv_az_tol).powi(2) + (alt_err * inv_alt_tol).powi(2);
+                    if best_match.is_none() || best_match.is_some_and(|m| err_metric < m.3) {
+                        best_match = Some((ti, az_err, alt_err, err_metric));
+                    }
+                }
+
+                let Some((best_ti, az_err, alt_err, _)) = best_match else {
+                    continue;
+                };
+
+                // Only surviving cells pay for the pyramid LOS ray-march.
+                if !line_of_sight_pyramid(
+                    pack,
+                    e,
+                    n,
+                    obs_z,
+                    params.target_e_m,
+                    params.target_n_m,
+                    params.target_z_m,
+                    params.refraction_k,
+                    true,
+                    params.target_clearance_radius_m,
+                ) {
+                    continue;
+                }
+
+                let sky_clr = sky_clearances[best_ti];
+                let score = compute_spot_score(
+                    az_err,
+                    alt_err,
+                    params.az_tol_rad,
+                    params.alt_tol_rad,
+                    sky_clr,
+                    d,
+                    params.min_dist_m,
+                    params.max_dist_m,
+                    mask,
+                );
+                let out_idx = oy * out_w + ox;
+                scores[out_idx] = score;
+                best_t_rel_s[out_idx] = track[best_ti].t_rel_s;
+                if score >= 0.25 {
+                    update_dirty_rect(&mut dirty_rect, ox as u32, oy as u32);
+                }
+
+                if score >= 0.45 {
+                    candidates.push(CandidateSpot {
+                        e_m: e,
+                        n_m: n,
+                        ground_z_m: ground_z,
+                        dist_m: d,
+                        az_rad: az,
+                        target_alt_rad: target_alt,
+                        t_rel_s: track[best_ti].t_rel_s,
+                        sky_clearance_rad: sky_clr,
+                        score,
+                        walk_mask: mask,
+                    });
+                }
             }
         }
     }
@@ -368,6 +708,7 @@ pub fn solve_inverse_grid(
         cell_size_m: out_cell,
         scores,
         best_t_rel_s,
+        dirty_rect,
         top_candidates,
     }
 }
@@ -435,7 +776,8 @@ pub struct DayAlignmentSummary {
     pub on_trail: bool,
 }
 
-/// Fast terrain-aware daily alignment summary using 1D reverse rays across `track`.
+/// Fast terrain-aware daily alignment summary using precalculated CSR visibility sectors when
+/// available (zero ray-marches, zero heap grid allocations), falling back to 1D reverse rays.
 pub fn summarize_day_alignment(
     pack: &LocalityPack,
     params: &InverseParams,
@@ -447,6 +789,168 @@ pub fn summarize_day_alignment(
     let mut best_dist_m = 0.0f32;
     let mut viable_samples = 0u32;
     let mut on_trail = false;
+
+    if track.is_empty() {
+        return DayAlignmentSummary {
+            day,
+            best_score,
+            best_t_rel_s,
+            best_dist_m,
+            viable_samples,
+            on_trail,
+        };
+    }
+
+    if let Some(pre) = pack.find_precalc_landmark(params) {
+        let sky_clearances: Vec<f32> = track
+            .iter()
+            .map(|s| {
+                pre.sky_clearance_rad(
+                    pack,
+                    s.az_rad,
+                    s.alt_rad,
+                    params.target_clearance_radius_m,
+                    params.sky_max_range_m,
+                )
+            })
+            .collect();
+        let track_index =
+            TrackAzIndex::build(track, &sky_clearances, params.az_tol_rad, params.alt_tol_rad);
+        if track_index.non_empty_bins.is_empty() {
+            return DayAlignmentSummary {
+                day,
+                best_score,
+                best_t_rel_s,
+                best_dist_m,
+                viable_samples,
+                on_trail,
+            };
+        }
+
+        let hdr = &pack.inner.header;
+        let iw = hdr.width as usize;
+        let stride = params.stride.max(1) as usize;
+        let min_d2 = params.min_dist_m * params.min_dist_m;
+        let max_d2 = params.max_dist_m * params.max_dist_m;
+        let inv_az_tol = 1.0 / params.az_tol_rad.max(1e-5);
+        let inv_alt_tol = 1.0 / params.alt_tol_rad.max(1e-5);
+        let mut viable_track = vec![false; track.len()];
+
+        for &bin in &track_index.non_empty_bins {
+            let bin_tracks = &track_index.bins[bin];
+            let s_min = track_index.min_slope[bin];
+            let s_max = track_index.max_slope[bin];
+            for cell in pre.sector_cells(bin) {
+                let col = cell.col as usize;
+                let row = cell.row as usize;
+                if stride > 1 && (col % stride != 0 || row % stride != 0) {
+                    continue;
+                }
+                let mask = cell.walk_mask;
+                if !is_walkable(mask, params.trails_only) {
+                    continue;
+                }
+                let e = hdr.col_to_e(col);
+                let n = hdr.row_to_n(row);
+                let de = params.target_e_m - e;
+                let dn = params.target_n_m - n;
+                let d2 = de * de + dn * dn;
+                if d2 < min_d2 || d2 > max_d2 {
+                    continue;
+                }
+                let min_r = (cell.min_clear_half_m as f32) * 0.5;
+                if min_r > params.target_clearance_radius_m + 0.6 {
+                    continue;
+                }
+                let ground_z = pack.inner.dem_m[row * iw + col];
+                if !ground_z.is_finite() {
+                    continue;
+                }
+                let d = d2.sqrt();
+                let obs_z = ground_z + params.eye_height_m;
+                let target_slope = crate::horizon::apparent_slope_f32(
+                    params.target_z_m,
+                    obs_z,
+                    d,
+                    params.refraction_k,
+                );
+                if target_slope < s_min || target_slope > s_max {
+                    continue;
+                }
+                let az = (cell.az_q16 as f32) * (std::f32::consts::TAU / 65536.0);
+                let target_alt = target_slope.atan();
+
+                let mut matched: Option<(usize, f32, f32, f32)> = None;
+                for &ti_u16 in bin_tracks {
+                    let ti = ti_u16 as usize;
+                    let sample = track[ti];
+                    let az_err = angular_diff_norm_rad(az, sample.az_rad);
+                    if az_err > params.az_tol_rad {
+                        continue;
+                    }
+                    let alt_err = (target_alt - sample.alt_rad).abs();
+                    if alt_err > params.alt_tol_rad {
+                        continue;
+                    }
+                    let err_metric =
+                        (az_err * inv_az_tol).powi(2) + (alt_err * inv_alt_tol).powi(2);
+                    if matched.is_none() || matched.is_some_and(|m| err_metric < m.3) {
+                        matched = Some((ti, az_err, alt_err, err_metric));
+                    }
+                }
+                let Some((best_ti, az_err, alt_err, _)) = matched else {
+                    continue;
+                };
+                if (min_r - params.target_clearance_radius_m).abs() <= 0.6
+                    && !line_of_sight_pyramid(
+                        pack,
+                        e,
+                        n,
+                        obs_z,
+                        params.target_e_m,
+                        params.target_n_m,
+                        params.target_z_m,
+                        params.refraction_k,
+                        true,
+                        params.target_clearance_radius_m,
+                    )
+                {
+                    continue;
+                }
+
+                let score = compute_spot_score(
+                    az_err,
+                    alt_err,
+                    params.az_tol_rad,
+                    params.alt_tol_rad,
+                    sky_clearances[best_ti],
+                    d,
+                    params.min_dist_m,
+                    params.max_dist_m,
+                    mask,
+                );
+                if score >= 0.50 {
+                    viable_track[best_ti] = true;
+                }
+                if score > best_score {
+                    best_score = score;
+                    best_t_rel_s = track[best_ti].t_rel_s;
+                    best_dist_m = d;
+                    on_trail = (mask & (walk_mask::ROAD_PATH | walk_mask::TOURIST_TRAIL)) != 0;
+                }
+            }
+        }
+        viable_samples = viable_track.into_iter().filter(|&v| v).count() as u32;
+
+        return DayAlignmentSummary {
+            day,
+            best_score,
+            best_t_rel_s,
+            best_dist_m,
+            viable_samples,
+            on_trail,
+        };
+    }
 
     for s in track {
         let spots = solve_reverse_ray_1d(pack, params, s.az_rad, s.alt_rad, s.t_rel_s);
@@ -672,5 +1176,101 @@ mod tests {
         assert!(snapped.snapped);
         assert_eq!(snapped.kind, "tourist_trail");
         assert!((snapped.e_m - 32.5).abs() < 5.0);
+    }
+
+    #[test]
+    fn precalc_inverse_grid_matches_dynamic_on_synthetic_pack() {
+        use crate::precalc::PrecalcLandmark;
+
+        let mut pack = build_ridge_and_pillar();
+        let target_e = 2.5f32;
+        let target_n = 0.0f32;
+        let target_z = 125.0f32;
+        let eye_h = 1.7f32;
+        let k = DEFAULT_REFRACTION_K as f32;
+
+        let params = InverseParams {
+            target_e_m: target_e,
+            target_n_m: target_n,
+            target_z_m: target_z,
+            min_dist_m: 150.0,
+            max_dist_m: 850.0,
+            eye_height_m: eye_h,
+            refraction_k: k,
+            az_tol_rad: 1.5_f32.to_radians(),
+            alt_tol_rad: 2.0_f32.to_radians(),
+            trails_only: false,
+            stride: 2,
+            target_clearance_radius_m: 25.0,
+            sky_max_range_m: 50_000.0,
+        };
+
+        let track: Vec<TrackSample> = (0..12)
+            .map(|i| TrackSample {
+                t_rel_s: (i * 60) as f32,
+                az_rad: (70.0 + i as f32 * 3.0).to_radians(),
+                alt_rad: (1.5 + i as f32 * 0.25).to_radians(),
+                semi_diam_rad: 0.27_f32.to_radians(),
+            })
+            .collect();
+
+        let dyn_res = solve_inverse_grid(&pack, &params, &track, 10);
+
+        let pre = PrecalcLandmark::build_for_landmark(
+            &pack,
+            "synthetic_center".to_string(),
+            target_e,
+            target_n,
+            target_z,
+            eye_h,
+            k,
+            1000.0,
+        );
+        pack.precalc_landmarks = vec![pre];
+        assert!(pack.find_precalc_landmark(&params).is_some());
+
+        let pre_res = solve_inverse_grid(&pack, &params, &track, 10);
+        assert_eq!(pre_res.width, dyn_res.width);
+        assert_eq!(pre_res.height, dyn_res.height);
+        assert_eq!(pre_res.dirty_rect, dyn_res.dirty_rect);
+
+        let mut max_score_diff = 0.0f32;
+        for (i, (&ds, &ps)) in dyn_res.scores.iter().zip(pre_res.scores.iter()).enumerate() {
+            let diff = (ds - ps).abs();
+            max_score_diff = max_score_diff.max(diff);
+            assert!(
+                diff <= 0.02,
+                "cell {i}: dyn={ds:.5} vs pre={ps:.5} (t_dyn={}, t_pre={})",
+                dyn_res.best_t_rel_s[i],
+                pre_res.best_t_rel_s[i]
+            );
+            if ds > 0.0 && ps > 0.0 {
+                assert_eq!(dyn_res.best_t_rel_s[i], pre_res.best_t_rel_s[i]);
+            }
+        }
+        assert_eq!(pre_res.top_candidates.len(), dyn_res.top_candidates.len());
+        for (dc, pc) in dyn_res
+            .top_candidates
+            .iter()
+            .zip(pre_res.top_candidates.iter())
+        {
+            assert!((dc.score - pc.score).abs() <= 0.02);
+            assert!((dc.e_m - pc.e_m).abs() < 1e-3);
+            assert!((dc.n_m - pc.n_m).abs() < 1e-3);
+        }
+
+        // Verify .lpk section 15 round-trip preserves precalc acceleration cleanly.
+        let bytes = pack
+            .to_bytes(crate::lpk::LpkWriteOptions::default())
+            .expect("encode with precalc");
+        let hdr = crate::lpk::parse_header(&bytes).expect("parse header");
+        assert_ne!(hdr.flags & crate::lpk::FLAG_HAS_PRECALC_LANDMARKS, 0);
+        let decoded = LocalityPack::from_bytes(&bytes).expect("decode with precalc");
+        assert_eq!(decoded.precalc_landmarks.len(), 1);
+        let dec_res = solve_inverse_grid(&decoded, &params, &track, 10);
+        assert_eq!(dec_res.top_candidates.len(), pre_res.top_candidates.len());
+        for (a, b) in pre_res.scores.iter().zip(dec_res.scores.iter()) {
+            assert!((a - b).abs() <= 0.02, "roundtrip score drift: {a} vs {b}");
+        }
     }
 }

@@ -74,7 +74,8 @@ impl MaxMipPyramid {
             };
         }
 
-        // Subsequent levels: max over `{2x, min(2x+1, prev_w-1)} × {2y, min(2y+1, prev_h-1)}`.
+        // Subsequent levels: max over 2×2 blocks using disjoint slices and branchless even pairs,
+        // handling the optional odd tail column once per row to preserve odd-edge spikes.
         for lvl in 1..levels.len() {
             let prev = levels[lvl - 1];
             let curr = levels[lvl];
@@ -82,19 +83,28 @@ impl MaxMipPyramid {
             let ph = prev.height as usize;
             let cw = curr.width as usize;
             let ch = curr.height as usize;
+            let pairs = pw / 2;
+
+            let (prev_part, rest) = data.split_at_mut(curr.offset);
+            let prev_slice = &prev_part[prev.offset..prev.offset + pw * ph];
+            let curr_slice = &mut rest[..cw * ch];
 
             for y in 0..ch {
                 let y0 = 2 * y;
-                let y1 = (2 * y + 1).min(ph - 1);
-                for x in 0..cw {
-                    let x0 = 2 * x;
-                    let x1 = (2 * x + 1).min(pw - 1);
+                let y1 = (y0 + 1).min(ph - 1);
+                let row0 = &prev_slice[y0 * pw..(y0 + 1) * pw];
+                let row1 = &prev_slice[y1 * pw..(y1 + 1) * pw];
+                let dst_row = &mut curr_slice[y * cw..(y + 1) * cw];
 
-                    let a = data[prev.offset + y0 * pw + x0];
-                    let b = data[prev.offset + y0 * pw + x1];
-                    let c = data[prev.offset + y1 * pw + x0];
-                    let d = data[prev.offset + y1 * pw + x1];
-                    data[curr.offset + y * cw + x] = a.max(b).max(c).max(d);
+                for (x, dst) in dst_row.iter_mut().enumerate().take(pairs) {
+                    let x0 = 2 * x;
+                    let m0 = row0[x0].max(row0[x0 + 1]);
+                    let m1 = row1[x0].max(row1[x0 + 1]);
+                    *dst = m0.max(m1);
+                }
+                if pairs < cw {
+                    let x0 = 2 * pairs;
+                    dst_row[pairs] = row0[x0].max(row1[x0]);
                 }
             }
         }

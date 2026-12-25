@@ -181,6 +181,22 @@ self.onmessage = async (ev: MessageEvent) => {
       return;
     }
 
+    if (type === 'day_ephemeris_and_track') {
+      const json = engine.day_ephemeris_and_track_json(
+        'moon',
+        payload.dayStartUtcMs,
+        payload.dayDurationS,
+        payload.obsLatDeg,
+        payload.obsLonDeg,
+        payload.obsElevOrthoM,
+        payload.altMinDeg,
+        payload.altMaxDeg,
+        payload.stepS ?? 60
+      );
+      (self as unknown as Worker).postMessage({ id, ok: true, result: JSON.parse(json) });
+      return;
+    }
+
     if (type === 'build_horizon_track') {
       const json = engine.build_horizon_track_json(
         'moon',
@@ -199,6 +215,22 @@ self.onmessage = async (ev: MessageEvent) => {
     if (type === 'month_ephemeris') {
       const json = engine.month_ephemeris_json(
         'moon',
+        new Float64Array(payload.dayStartsUtcMs),
+        new Float64Array(payload.dayDurationsS),
+        payload.obsLatDeg,
+        payload.obsLonDeg,
+        payload.obsElevOrthoM,
+        payload.altMinDeg,
+        payload.altMaxDeg
+      );
+      (self as unknown as Worker).postMessage({ id, ok: true, result: JSON.parse(json) });
+      return;
+    }
+
+    if (type === 'month_calendar_sweep') {
+      const json = engine.month_calendar_sweep_json(
+        'moon',
+        payload.params ? JSON.stringify(payload.params) : '',
         new Float64Array(payload.dayStartsUtcMs),
         new Float64Array(payload.dayDurationsS),
         payload.obsLatDeg,
@@ -247,6 +279,19 @@ self.onmessage = async (ev: MessageEvent) => {
         { id, ok: true, result: clearances.buffer },
         [clearances.buffer]
       );
+      return;
+    }
+
+    if (type === 'rank_compact_candidates') {
+      const json = engine.rank_compact_candidates_json(
+        JSON.stringify(payload.params),
+        new Uint32Array(payload.outIndices as ArrayBuffer),
+        new Float32Array(payload.scores as ArrayBuffer),
+        new Float32Array(payload.tRelS as ArrayBuffer),
+        payload.outW,
+        payload.topK ?? 5
+      );
+      (self as unknown as Worker).postMessage({ id, ok: true, result: JSON.parse(json) });
       return;
     }
 

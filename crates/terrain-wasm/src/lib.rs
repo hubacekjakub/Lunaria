@@ -3,15 +3,15 @@
 //! for the offscreen WebGPU WGSL compute runner.
 
 use astro_core::{
-    azimuth_rad, day_ephemeris_summary, find_next_major_moon_phase_utc_ms, sample_horizon_track,
-    CelestialBody, EnuPoint, EphemerisProvider, GeoPoint, ObserverGeo, SolarEphemerisProvider,
+    azimuth_rad, find_next_major_moon_phase_utc_ms, CelestialBody, DayEphemerisSummary, EnuPoint,
+    EphemerisProvider, FastEphemerisWindow, GeoPoint, ObserverGeo, SolarEphemerisProvider,
     TrackSample,
 };
 use serde::Serialize;
 use terrain_core::{
     compute_horizon_pyramid, sky_clearance_rad_pyramid, snap_camera_to_walkable_trail,
-    solve_inverse_grid, summarize_day_alignment, walk_mask, HorizonConfig, InverseParams,
-    LocalityPack, MaxMipPyramid,
+    solve_inverse_grid, summarize_day_alignment, walk_mask, DayAlignmentSummary, HorizonConfig,
+    InverseParams, LocalityPack, MaxMipPyramid,
 };
 use wasm_bindgen::prelude::*;
 
@@ -44,6 +44,46 @@ pub fn body_state_json(
     };
     let state = SolarEphemerisProvider::new().body_state(parsed_body, utc_unix_ms as i64, &obs);
     to_json(&state)
+}
+
+/// Zero-JSON topocentric Sun/Moon state returned as:
+/// `[azimuth_rad, alt_geometric_rad, alt_refracted_rad, semi_diam_rad, distance_km, illumination, bright_limb_zenith_angle_rad]`.
+#[wasm_bindgen]
+pub fn body_state_vec(
+    body: &str,
+    utc_unix_ms: f64,
+    lat_deg: f64,
+    lon_deg: f64,
+    elev_ellipsoidal_m: f64,
+) -> Result<Vec<f64>, JsValue> {
+    let parsed_body = parse_body(body)?;
+    let obs = ObserverGeo {
+        lat_deg,
+        lon_deg,
+        elev_ellipsoidal_m,
+    };
+    let s = SolarEphemerisProvider::new().body_state(parsed_body, utc_unix_ms as i64, &obs);
+    Ok(vec![
+        s.azimuth_rad,
+        s.alt_geometric_rad,
+        s.alt_refracted_rad,
+        s.semi_diam_rad,
+        s.distance_km,
+        s.illumination,
+        s.bright_limb_zenith_angle_rad,
+    ])
+}
+
+#[derive(Serialize)]
+struct DayEphemerisAndTrack {
+    summary: DayEphemerisSummary,
+    track: Vec<TrackSample>,
+}
+
+#[derive(Serialize)]
+struct MonthCalendarSweep {
+    ephemeris: Vec<DayEphemerisSummary>,
+    alignments: Vec<DayAlignmentSummary>,
 }
 
 #[derive(Serialize)]
@@ -335,11 +375,11 @@ impl LocalityEngine {
             lon_deg: obs_lon_deg,
             elev_ellipsoidal_m: obs_elev_ortho_m + self.pack.origin.geoid_undulation_m,
         };
-        let track = sample_horizon_track(
-            &SolarEphemerisProvider::new(),
+        let start_ms = day_start_utc_ms as i64;
+        let win = FastEphemerisWindow::for_observer_span(obs, start_ms, start_ms + 86_400_000);
+        let track = win.sample_horizon_track_at(
             b,
-            &obs,
-            day_start_utc_ms as i64,
+            start_ms,
             alt_min_deg,
             alt_max_deg,
             step_s as i64,
@@ -387,18 +427,55 @@ impl LocalityEngine {
             lon_deg: obs_lon_deg,
             elev_ellipsoidal_m: obs_elev_ortho_m + self.pack.origin.geoid_undulation_m,
         };
-        let (summary, _track) = day_ephemeris_summary(
-            &SolarEphemerisProvider::new(),
+        let start_ms = day_start_utc_ms as i64;
+        let dur_s = day_duration_s as i64;
+        let win = FastEphemerisWindow::for_observer_span(obs, start_ms, start_ms + dur_s.max(0) * 1_000);
+        let (summary, _track) = win.day_summary_and_track(
             b,
-            &obs,
             1,
-            day_start_utc_ms as i64,
-            day_duration_s as i64,
+            start_ms,
+            dur_s,
             alt_min_deg,
             alt_max_deg,
             step_s.max(30) as i64,
         );
         to_json(&summary)
+    }
+
+    /// Compute BOTH a single local day's ephemeris summary and its horizon `TrackSample[]`
+    /// in a single `FastEphemerisWindow::day_summary_and_track` pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn day_ephemeris_and_track_json(
+        &self,
+        body: &str,
+        day_start_utc_ms: f64,
+        day_duration_s: f64,
+        obs_lat_deg: f64,
+        obs_lon_deg: f64,
+        obs_elev_ortho_m: f64,
+        alt_min_deg: f64,
+        alt_max_deg: f64,
+        step_s: u32,
+    ) -> Result<String, JsValue> {
+        let b = parse_body(body)?;
+        let obs = ObserverGeo {
+            lat_deg: obs_lat_deg,
+            lon_deg: obs_lon_deg,
+            elev_ellipsoidal_m: obs_elev_ortho_m + self.pack.origin.geoid_undulation_m,
+        };
+        let start_ms = day_start_utc_ms as i64;
+        let dur_s = day_duration_s as i64;
+        let win = FastEphemerisWindow::for_observer_span(obs, start_ms, start_ms + dur_s.max(0) * 1_000);
+        let (summary, track) = win.day_summary_and_track(
+            b,
+            1,
+            start_ms,
+            dur_s,
+            alt_min_deg,
+            alt_max_deg,
+            step_s.max(30) as i64,
+        );
+        to_json(&DayEphemerisAndTrack { summary, track })
     }
 
     /// Fast Stage-1 ephemeris sweep for an entire month (Moon phases, syzygy crossings, rise/set).
@@ -415,19 +492,21 @@ impl LocalityEngine {
         alt_max_deg: f64,
     ) -> Result<String, JsValue> {
         let b = parse_body(body)?;
+        let n = day_starts_utc_ms.len().min(day_durations_s.len());
+        if n == 0 {
+            return Ok("[]".to_string());
+        }
         let obs = ObserverGeo {
             lat_deg: obs_lat_deg,
             lon_deg: obs_lon_deg,
             elev_ellipsoidal_m: obs_elev_ortho_m + self.pack.origin.geoid_undulation_m,
         };
-        let provider = SolarEphemerisProvider::new();
-        let n = day_starts_utc_ms.len().min(day_durations_s.len());
+        let (min_start, max_end) = span_bounds(day_starts_utc_ms, day_durations_s, n);
+        let win = FastEphemerisWindow::for_observer_span(obs, min_start, max_end);
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
-            let (summary, _track) = day_ephemeris_summary(
-                &provider,
+            let (summary, _track) = win.day_summary_and_track(
                 b,
-                &obs,
                 (i + 1) as u32,
                 day_starts_utc_ms[i] as i64,
                 day_durations_s[i] as i64,
@@ -456,6 +535,13 @@ impl LocalityEngine {
         alt_max_deg: f64,
     ) -> Result<String, JsValue> {
         let b = parse_body(body)?;
+        let n = day_numbers
+            .len()
+            .min(day_starts_utc_ms.len())
+            .min(day_durations_s.len());
+        if n == 0 {
+            return Ok("[]".to_string());
+        }
         let params: InverseParams =
             serde_json::from_str(params_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
         let obs = ObserverGeo {
@@ -463,17 +549,12 @@ impl LocalityEngine {
             lon_deg: obs_lon_deg,
             elev_ellipsoidal_m: obs_elev_ortho_m + self.pack.origin.geoid_undulation_m,
         };
-        let provider = SolarEphemerisProvider::new();
-        let n = day_numbers
-            .len()
-            .min(day_starts_utc_ms.len())
-            .min(day_durations_s.len());
+        let (min_start, max_end) = span_bounds(day_starts_utc_ms, day_durations_s, n);
+        let win = FastEphemerisWindow::for_observer_span(obs, min_start, max_end);
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
-            let (_summary, track) = day_ephemeris_summary(
-                &provider,
+            let (_summary, track) = win.day_summary_and_track(
                 b,
-                &obs,
                 day_numbers[i],
                 day_starts_utc_ms[i] as i64,
                 day_durations_s[i] as i64,
@@ -489,6 +570,69 @@ impl LocalityEngine {
             ));
         }
         to_json(&out)
+    }
+
+    /// Combined single-window full-month calendar sweep returning both `ephemeris` and
+    /// optional `alignments` (when `params_json_opt` is non-empty) from a single `step_s = 180` pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn month_calendar_sweep_json(
+        &self,
+        body: &str,
+        params_json_opt: &str,
+        day_starts_utc_ms: &[f64],
+        day_durations_s: &[f64],
+        obs_lat_deg: f64,
+        obs_lon_deg: f64,
+        obs_elev_ortho_m: f64,
+        alt_min_deg: f64,
+        alt_max_deg: f64,
+    ) -> Result<String, JsValue> {
+        let b = parse_body(body)?;
+        let n = day_starts_utc_ms.len().min(day_durations_s.len());
+        if n == 0 {
+            return to_json(&MonthCalendarSweep {
+                ephemeris: Vec::new(),
+                alignments: Vec::new(),
+            });
+        }
+        let params: Option<InverseParams> = if params_json_opt.trim().is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::from_str(params_json_opt)
+                    .map_err(|e| JsValue::from_str(&e.to_string()))?,
+            )
+        };
+        let obs = ObserverGeo {
+            lat_deg: obs_lat_deg,
+            lon_deg: obs_lon_deg,
+            elev_ellipsoidal_m: obs_elev_ortho_m + self.pack.origin.geoid_undulation_m,
+        };
+        let (min_start, max_end) = span_bounds(day_starts_utc_ms, day_durations_s, n);
+        let win = FastEphemerisWindow::for_observer_span(obs, min_start, max_end);
+
+        let mut ephemeris = Vec::with_capacity(n);
+        let mut alignments = Vec::with_capacity(if params.is_some() { n } else { 0 });
+        for i in 0..n {
+            let day = (i + 1) as u32;
+            let (summary, track) = win.day_summary_and_track(
+                b,
+                day,
+                day_starts_utc_ms[i] as i64,
+                day_durations_s[i] as i64,
+                alt_min_deg,
+                alt_max_deg,
+                180,
+            );
+            ephemeris.push(summary);
+            if let Some(ref p) = params {
+                alignments.push(summarize_day_alignment(&self.pack, p, &track, day));
+            }
+        }
+        to_json(&MonthCalendarSweep {
+            ephemeris,
+            alignments,
+        })
     }
 
     /// Magnetic camera snap onto nearby KČT tourist trail (`0x40`) or footpath/road (`0x08`).
@@ -537,8 +681,18 @@ impl LocalityEngine {
         let ly = 0.600f32;
         let lz = 0.529f32;
         let flat_dot = lz;
+        let inv_hi = 255.0 / (1.0 - flat_dot);
+        let inv_sh = 255.0 / flat_dot;
         let feather_x = (out_w as f32 * 0.05).max(1.0);
         let feather_y = (out_h as f32 * 0.05).max(1.0);
+
+        let mut hi_lut = [0u8; 256];
+        let mut sh_lut = [0u8; 256];
+        for i in 0..256 {
+            let t = (i as f32 / 255.0).powf(0.85);
+            hi_lut[i] = (t * 165.0).clamp(0.0, 165.0) as u8;
+            sh_lut[i] = (t * 195.0).clamp(0.0, 195.0) as u8;
+        }
 
         for oy in 0..out_h {
             let r = (oy * step).min(ih_len - 1);
@@ -590,18 +744,20 @@ impl LocalityEngine {
                 let oidx = (img_y * out_w + ox) * 4;
                 if diff > 0.0 {
                     // Transparent slope-only NW moonlight highlight.
-                    let t = (diff / (1.0 - flat_dot)).clamp(0.0, 1.0).powf(0.85);
+                    let lut_idx = (diff * inv_hi).clamp(0.0, 255.0) as usize;
+                    let base_a = hi_lut[lut_idx];
                     rgba[oidx] = 186;
                     rgba[oidx + 1] = 230;
                     rgba[oidx + 2] = 253;
-                    rgba[oidx + 3] = (t * 165.0 * edge).clamp(0.0, 165.0) as u8;
+                    rgba[oidx + 3] = if edge < 1.0 { (base_a as f32 * edge) as u8 } else { base_a };
                 } else {
                     // Transparent slope-only SE midnight shadow.
-                    let t = (-diff / flat_dot).clamp(0.0, 1.0).powf(0.85);
+                    let lut_idx = (-diff * inv_sh).clamp(0.0, 255.0) as usize;
+                    let base_a = sh_lut[lut_idx];
                     rgba[oidx] = 4;
                     rgba[oidx + 1] = 8;
                     rgba[oidx + 2] = 22;
-                    rgba[oidx + 3] = (t * 195.0 * edge).clamp(0.0, 195.0) as u8;
+                    rgba[oidx + 3] = if edge < 1.0 { (base_a as f32 * edge) as u8 } else { base_a };
                 }
             }
         }
@@ -620,7 +776,12 @@ impl LocalityEngine {
         let track: Vec<TrackSample> =
             serde_json::from_str(track_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
         let res = solve_inverse_grid(&self.pack, &params, &track, top_k as usize);
-        let rgba = render_moonlight_contours(&res.scores, res.width as usize, res.height as usize);
+        let rgba = render_moonlight_contours(
+            &res.scores,
+            res.width as usize,
+            res.height as usize,
+            res.dirty_rect,
+        );
         let meta = InverseOutputMeta {
             width: res.width,
             height: res.height,
@@ -685,21 +846,32 @@ impl LocalityEngine {
             serde_json::from_str(params_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
         let track: Vec<TrackSample> =
             serde_json::from_str(track_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let pre = self.pack.find_precalc_landmark(&params);
         Ok(track
             .iter()
             .map(|s| {
-                sky_clearance_rad_pyramid(
-                    &self.pack,
-                    params.target_e_m,
-                    params.target_n_m,
-                    params.target_z_m,
-                    s.az_rad,
-                    s.alt_rad,
-                    params.refraction_k,
-                    true,
-                    params.target_clearance_radius_m,
-                    params.sky_max_range_m,
-                )
+                if let Some(p) = pre {
+                    p.sky_clearance_rad(
+                        &self.pack,
+                        s.az_rad,
+                        s.alt_rad,
+                        params.target_clearance_radius_m,
+                        params.sky_max_range_m,
+                    )
+                } else {
+                    sky_clearance_rad_pyramid(
+                        &self.pack,
+                        params.target_e_m,
+                        params.target_n_m,
+                        params.target_z_m,
+                        s.az_rad,
+                        s.alt_rad,
+                        params.refraction_k,
+                        true,
+                        params.target_clearance_radius_m,
+                        params.sky_max_range_m,
+                    )
+                }
             })
             .collect())
     }
@@ -773,6 +945,82 @@ impl LocalityEngine {
         }
         to_json(&top)
     }
+
+    /// Rank and spatially deduplicate (`min_sep = 150 m`) only compacted GPU candidates
+    /// (`score >= 0.45`), avoiding transferring full-grid `scores`/`best_t_rel_s` buffers.
+    pub fn rank_compact_candidates_json(
+        &self,
+        params_json: &str,
+        out_indices: &[u32],
+        scores: &[f32],
+        t_rel_s: &[f32],
+        out_w: u32,
+        top_k: u32,
+    ) -> Result<String, JsValue> {
+        if out_w == 0 {
+            return Ok("[]".to_string());
+        }
+        let params: InverseParams =
+            serde_json::from_str(params_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let hdr = &self.pack.inner.header;
+        let stride = params.stride.max(1) as usize;
+        let iw = hdr.width as usize;
+        let ih = hdr.height as usize;
+        let ow = out_w as usize;
+        let n = out_indices.len().min(scores.len()).min(t_rel_s.len());
+        let mut cands = Vec::with_capacity(n);
+
+        for i in 0..n {
+            let s = scores[i];
+            if s < 0.45 {
+                continue;
+            }
+            let idx = out_indices[i] as usize;
+            let ox = idx % ow;
+            let oy = idx / ow;
+            let row = (oy * stride).min(ih - 1);
+            let col = (ox * stride).min(iw - 1);
+            let e = hdr.col_to_e(col);
+            let n_m = hdr.row_to_n(row);
+            let de = params.target_e_m - e;
+            let dn = params.target_n_m - n_m;
+            let d = (de * de + dn * dn).sqrt();
+            let gz = self.pack.inner.dem_m[row * iw + col];
+            let mask = self.pack.inner.walk_mask[row * iw + col];
+            cands.push(terrain_core::CandidateSpot {
+                e_m: e,
+                n_m,
+                ground_z_m: gz,
+                dist_m: d,
+                az_rad: azimuth_rad(de as f64, dn as f64) as f32,
+                target_alt_rad: terrain_core::apparent_alt_rad_f32(
+                    params.target_z_m,
+                    gz + params.eye_height_m,
+                    d,
+                    params.refraction_k,
+                ),
+                t_rel_s: t_rel_s[i],
+                sky_clearance_rad: 0.0,
+                score: s,
+                walk_mask: mask,
+            });
+        }
+
+        cands.sort_by(|a, b| b.score.total_cmp(&a.score));
+        let mut top = Vec::with_capacity(top_k as usize);
+        let min_sep2 = 150.0_f32 * 150.0_f32;
+        for c in cands {
+            if top.len() >= top_k as usize {
+                break;
+            }
+            if !top.iter().any(|p: &terrain_core::CandidateSpot| {
+                (p.e_m - c.e_m).powi(2) + (p.n_m - c.n_m).powi(2) < min_sep2
+            }) {
+                top.push(c);
+            }
+        }
+        to_json(&top)
+    }
 }
 
 #[wasm_bindgen]
@@ -799,18 +1047,36 @@ impl InverseWasmResult {
     }
 }
 
-/// CPU parity mirror of `shaders/common.wgsl::moonlight_contour_rgba`.
-fn render_moonlight_contours(scores: &[f32], w: usize, h: usize) -> Vec<u8> {
+/// CPU parity mirror of `shaders/common.wgsl::moonlight_contour_rgba`,
+/// skipping empty buffers and clamping iteration to the expanded `dirty_rect`.
+fn render_moonlight_contours(
+    scores: &[f32],
+    w: usize,
+    h: usize,
+    dirty_rect: Option<[u32; 4]>,
+) -> Vec<u8> {
     let mut out = vec![0u8; w * h * 4];
-    for y in 0..h {
+    let Some([rx0, ry0, rx1, ry1]) = dirty_rect else {
+        return out;
+    };
+    if w == 0 || h == 0 {
+        return out;
+    }
+    let x_start = (rx0.saturating_sub(1) as usize).min(w - 1);
+    let x_end = (rx1 as usize).min(w - 1);
+    let y_start = (ry0.saturating_sub(1) as usize).min(h - 1);
+    let y_end = (ry1 as usize).min(h - 1);
+    for y in y_start..=y_end {
         let img_y = (h - 1) - y;
-        for x in 0..w {
-            let s = scores[y * w + x];
+        let row_off = y * w;
+        let out_row_off = img_y * w;
+        for x in x_start..=x_end {
+            let s = scores[row_off + x];
             if s < 0.25 {
                 continue;
             }
-            let sr = if x + 1 < w { scores[y * w + x + 1] } else { 0.0 };
-            let su = if y + 1 < h { scores[(y + 1) * w + x] } else { 0.0 };
+            let sr = if x + 1 < w { scores[row_off + x + 1] } else { 0.0 };
+            let su = if y + 1 < h { scores[row_off + w + x] } else { 0.0 };
 
             let (mut r, mut g, mut b, mut a) = if s >= 0.86 {
                 (254u8, 243u8, 199u8, 200u8) // pale moonlight gold
@@ -833,7 +1099,7 @@ fn render_moonlight_contours(scores: &[f32], w: usize, h: usize) -> Vec<u8> {
                 (r, g, b, a) = (56, 189, 248, 242);
             }
 
-            let o = (img_y * w + x) * 4;
+            let o = (out_row_off + x) * 4;
             out[o] = r;
             out[o + 1] = g;
             out[o + 2] = b;
@@ -841,6 +1107,22 @@ fn render_moonlight_contours(scores: &[f32], w: usize, h: usize) -> Vec<u8> {
         }
     }
     out
+}
+
+fn span_bounds(day_starts_utc_ms: &[f64], day_durations_s: &[f64], n: usize) -> (i64, i64) {
+    let mut min_start = i64::MAX;
+    let mut max_end = i64::MIN;
+    for i in 0..n {
+        let s = day_starts_utc_ms[i] as i64;
+        let e = s + (day_durations_s[i] as i64).max(0) * 1_000;
+        if s < min_start {
+            min_start = s;
+        }
+        if e > max_end {
+            max_end = e;
+        }
+    }
+    (min_start, max_end.max(min_start))
 }
 
 fn encode_mip_meta(pyr: &MaxMipPyramid) -> Vec<u32> {

@@ -206,7 +206,7 @@ pub fn build_locality_pack(
     }
 
     let built_unix_s = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
-    let pack = LocalityPack {
+    let mut pack = LocalityPack {
         slug: loc.slug.clone(),
         origin,
         built_unix_s,
@@ -227,7 +227,20 @@ pub fn build_locality_pack(
         },
         inner: InnerTerrain::new(inner_hdr, inner_dem, inner_canopy, walk),
         outer: Some(OuterTerrain::new(outer_hdr, outer_dem)),
+        precalc_landmarks: Vec::new(),
     };
+
+    pack.build_precalc_landmarks();
+    let total_vis_cells: usize = pack
+        .precalc_landmarks
+        .iter()
+        .map(|lm| lm.visible_cells.len())
+        .sum();
+    println!(
+        "Precalculated {} landmark viewshed(s) ({} total visible cells).",
+        pack.precalc_landmarks.len(),
+        total_vis_cells
+    );
 
     let bytes = pack.to_bytes(LpkWriteOptions::default())?;
     if let Some(parent) = out_path.parent() {

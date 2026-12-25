@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
+    precalc::{decode_precalc_landmarks, encode_precalc_landmarks, PrecalcLandmark},
     pyramid::{sample_bilinear, MaxMipPyramid},
     LandmarkConfig, LPK_GRID_HEADER_BYTES, LPK_HEADER_BYTES, LPK_MAGIC, LPK_SECTION_ENTRY_BYTES,
     LPK_VERSION,
@@ -27,6 +28,8 @@ use crate::{
 pub const FLAG_HAS_OUTER_RING: u16 = 1 << 0;
 /// Header flag indicating prebuilt max-mip pyramids are stored inside the file.
 pub const FLAG_HAS_PREBUILT_MIPS: u16 = 1 << 1;
+/// Header flag indicating precalculated landmark acceleration tables (`PRECALC_LANDMARKS`) are stored.
+pub const FLAG_HAS_PRECALC_LANDMARKS: u16 = 1 << 2;
 
 /// Section kind identifiers stored in `SectionEntry.kind`.
 pub mod section_kind {
@@ -44,6 +47,14 @@ pub mod section_kind {
     pub const INNER_CANOPY_U8_M: u16 = 10;
     /// Compact row-wise ZigZag delta + byte-plane split outer `u16` DEM (`0.50 m` default).
     pub const OUTER_DEM_Q16_DELTA: u16 = 11;
+    /// Lossless 2D clamped Lorenzo planar predictor + 1/3-byte varint `u16` DEM.
+    pub const INNER_DEM_Q16_LORENZO: u16 = 12;
+    /// Lossless 2D clamped Lorenzo planar predictor + 1/3-byte varint outer `u16` DEM.
+    pub const OUTER_DEM_Q16_LORENZO: u16 = 13;
+    /// Lossless 2D LOCO-I MED predictor + ZigZag `u8` canopy obstruction height.
+    pub const INNER_CANOPY_U8_MED: u16 = 14;
+    /// Precalculated landmark far-horizon & min-clearance acceleration tables.
+    pub const PRECALC_LANDMARKS: u16 = 15;
 }
 
 /// Compression codes stored in `SectionEntry.compression`.
@@ -291,6 +302,8 @@ pub struct LocalityPack {
     pub metadata: PackMetadata,
     pub inner: InnerTerrain,
     pub outer: Option<OuterTerrain>,
+    /// Optional precalculated landmark visibility & far-horizon acceleration tables (section 15).
+    pub precalc_landmarks: Vec<PrecalcLandmark>,
 }
 
 /// Encoding options for writing `.lpk` v1 files.
@@ -298,8 +311,10 @@ pub struct LocalityPack {
 pub struct LpkWriteOptions {
     pub compress_zstd: bool,
     pub dem_q16_scale_m: f32,
-    /// When `true`, emit compact ZigZag row-delta byte-plane DEM (`9`/`11`) and `u8` canopy (`10`).
+    /// When `true`, emit 2D Lorenzo-varint DEM (`12`/`13`) and 2D MED `u8` canopy (`14`).
     pub compact_delta: bool,
+    /// When `true` and `precalc_landmarks` is non-empty, emit section `15` and set `FLAG_HAS_PRECALC_LANDMARKS`.
+    pub include_precalc: bool,
 }
 
 impl Default for LpkWriteOptions {
@@ -308,6 +323,7 @@ impl Default for LpkWriteOptions {
             compress_zstd: true,
             dem_q16_scale_m: 0.10,
             compact_delta: true,
+            include_precalc: true,
         }
     }
 }
@@ -344,16 +360,16 @@ impl LocalityPack {
 
     /// Encode this pack into the `.lpk` v1 binary format.
     pub fn to_bytes(&self, opts: LpkWriteOptions) -> Result<Vec<u8>, LpkError> {
-        let mut sections: Vec<(u16, Vec<u8>)> = Vec::with_capacity(5);
+        let mut sections: Vec<(u16, Vec<u8>)> = Vec::with_capacity(6);
 
         if opts.compact_delta {
             sections.push((
-                section_kind::INNER_DEM_Q16_DELTA,
-                encode_dem_q16_delta(&self.inner.header, &self.inner.dem_m, opts.dem_q16_scale_m),
+                section_kind::INNER_DEM_Q16_LORENZO,
+                encode_dem_q16_lorenzo(&self.inner.header, &self.inner.dem_m, opts.dem_q16_scale_m),
             ));
             sections.push((
-                section_kind::INNER_CANOPY_U8_M,
-                encode_canopy_u8_m(&self.inner.header, &self.inner.canopy_m),
+                section_kind::INNER_CANOPY_U8_MED,
+                encode_canopy_u8_med(&self.inner.header, &self.inner.canopy_m),
             ));
         } else {
             sections.push((
@@ -375,8 +391,8 @@ impl LocalityPack {
             flags |= FLAG_HAS_OUTER_RING;
             if opts.compact_delta {
                 sections.push((
-                    section_kind::OUTER_DEM_Q16_DELTA,
-                    encode_dem_q16_delta(&outer.header, &outer.dem_m, opts.dem_q16_scale_m.max(0.5)),
+                    section_kind::OUTER_DEM_Q16_LORENZO,
+                    encode_dem_q16_lorenzo(&outer.header, &outer.dem_m, opts.dem_q16_scale_m.max(0.5)),
                 ));
             } else {
                 sections.push((
@@ -384,6 +400,14 @@ impl LocalityPack {
                     encode_dem_q16(&outer.header, &outer.dem_m, opts.dem_q16_scale_m),
                 ));
             }
+        }
+
+        if opts.include_precalc && !self.precalc_landmarks.is_empty() {
+            flags |= FLAG_HAS_PRECALC_LANDMARKS;
+            sections.push((
+                section_kind::PRECALC_LANDMARKS,
+                encode_precalc_landmarks(&self.precalc_landmarks),
+            ));
         }
 
         let meta_bytes = serde_json::to_vec(&self.metadata)?;
@@ -492,7 +516,10 @@ impl LocalityPack {
         };
 
         let (inner_hdr, inner_dem) =
-            if let Some(entry) = find_section(section_kind::INNER_DEM_Q16_DELTA) {
+            if let Some(entry) = find_section(section_kind::INNER_DEM_Q16_LORENZO) {
+                let raw = read_section_bytes(bytes, entry)?;
+                decode_dem_q16_lorenzo(entry.kind, &raw)?
+            } else if let Some(entry) = find_section(section_kind::INNER_DEM_Q16_DELTA) {
                 let raw = read_section_bytes(bytes, entry)?;
                 decode_dem_q16_delta(entry.kind, &raw)?
             } else if let Some(entry) = find_section(section_kind::INNER_DEM_Q16) {
@@ -506,7 +533,9 @@ impl LocalityPack {
             };
 
         let (_, inner_canopy) =
-            if let Some(entry) = find_section(section_kind::INNER_CANOPY_U8_M) {
+            if let Some(entry) = find_section(section_kind::INNER_CANOPY_U8_MED) {
+                decode_canopy_u8_med(entry.kind, &read_section_bytes(bytes, entry)?)?
+            } else if let Some(entry) = find_section(section_kind::INNER_CANOPY_U8_M) {
                 decode_canopy_u8_m(entry.kind, &read_section_bytes(bytes, entry)?)?
             } else if let Some(entry) = find_section(section_kind::INNER_CANOPY_U16_DM) {
                 decode_canopy_u16_dm(entry.kind, &read_section_bytes(bytes, entry)?)?
@@ -519,7 +548,11 @@ impl LocalityPack {
         let (_, inner_mask) =
             decode_walk_mask(mask_entry.kind, &read_section_bytes(bytes, mask_entry)?)?;
 
-        let outer = if let Some(entry) = find_section(section_kind::OUTER_DEM_Q16_DELTA) {
+        let outer = if let Some(entry) = find_section(section_kind::OUTER_DEM_Q16_LORENZO) {
+            let raw = read_section_bytes(bytes, entry)?;
+            let (outer_hdr, outer_dem) = decode_dem_q16_lorenzo(entry.kind, &raw)?;
+            Some(OuterTerrain::new(outer_hdr, outer_dem))
+        } else if let Some(entry) = find_section(section_kind::OUTER_DEM_Q16_DELTA) {
             let raw = read_section_bytes(bytes, entry)?;
             let (outer_hdr, outer_dem) = decode_dem_q16_delta(entry.kind, &raw)?;
             Some(OuterTerrain::new(outer_hdr, outer_dem))
@@ -536,16 +569,32 @@ impl LocalityPack {
         let meta_raw = read_section_bytes(bytes, meta_entry)?;
         let metadata: PackMetadata = serde_json::from_slice(&meta_raw)?;
 
+        let decoded_precalc = if let Some(entry) = find_section(section_kind::PRECALC_LANDMARKS) {
+            let raw = read_section_bytes(bytes, entry)?;
+            decode_precalc_landmarks(&raw)?
+        } else {
+            Vec::new()
+        };
+
         let inner = InnerTerrain::new(inner_hdr, inner_dem, inner_canopy, inner_mask);
 
-        Ok(Self {
+        let mut pack = Self {
             slug: header.slug,
             origin: header.origin,
             built_unix_s: header.built_unix_s,
             metadata,
             inner,
             outer,
-        })
+            precalc_landmarks: Vec::new(),
+        };
+        if !decoded_precalc.is_empty() {
+            let mut rebuilt = decoded_precalc;
+            for pre in &mut rebuilt {
+                pre.rebuild_index(&pack);
+            }
+            pack.precalc_landmarks = rebuilt;
+        }
+        Ok(pack)
     }
 }
 
@@ -703,6 +752,7 @@ fn decode_dem_q16(kind: u16, raw: &[u8]) -> Result<(GridHeader, Vec<f32>), LpkEr
 /// Preserves exact `u16::MAX` NaN sentinel as a separate rare-delta sentinel when encountered:
 /// since all real elevations are quantized to `0..=65533`, `q == 65534` encodes NaN directly
 /// with zero bit-loss.
+#[cfg(test)]
 fn encode_dem_q16_delta(base_hdr: &GridHeader, dem_m: &[f32], default_scale_m: f32) -> Vec<u8> {
     let mut min_z = f32::INFINITY;
     let mut max_z = f32::NEG_INFINITY;
@@ -792,6 +842,273 @@ fn decode_dem_q16_delta(kind: u16, raw: &[u8]) -> Result<(GridHeader, Vec<f32>),
     Ok((hdr, out))
 }
 
+fn encode_dem_q16_lorenzo(base_hdr: &GridHeader, dem_m: &[f32], default_scale_m: f32) -> Vec<u8> {
+    let mut min_z = f32::INFINITY;
+    let mut max_z = f32::NEG_INFINITY;
+    for &z in dem_m {
+        if z.is_finite() {
+            min_z = min_z.min(z);
+            max_z = max_z.max(z);
+        }
+    }
+    let (z_base, z_scale) = if !min_z.is_finite() {
+        (0.0, default_scale_m)
+    } else {
+        let range = (max_z - min_z).max(0.0);
+        let min_scale_for_range = range / 65533.0;
+        let scale = default_scale_m.max(min_scale_for_range);
+        (min_z, scale)
+    };
+
+    let w = base_hdr.width as usize;
+    let h = base_hdr.height as usize;
+    let count = w * h;
+    let hdr = GridHeader {
+        z_base_m: z_base,
+        z_scale_m: z_scale,
+        mip_levels: 1,
+        ..*base_hdr
+    };
+
+    let mut q_buf = vec![0u16; count];
+    for (dst, &z) in q_buf.iter_mut().zip(dem_m.iter()) {
+        *dst = if z.is_finite() {
+            ((z - z_base) / z_scale).round().clamp(0.0, 65533.0) as u16
+        } else {
+            65534u16
+        };
+    }
+
+    let mut out = Vec::with_capacity(LPK_GRID_HEADER_BYTES + count + count / 16);
+    hdr.encode(&mut out);
+
+    for y in 0..h {
+        let row_off = y * w;
+        for x in 0..w {
+            let idx = row_off + x;
+            let q = q_buf[idx];
+            let pred = lorenzo_predict_q16(&q_buf, w, x, y, idx);
+            let diff = q.wrapping_sub(pred) as i16;
+            let zz = ((diff << 1) ^ (diff >> 15)) as u16;
+            if zz < 255 {
+                out.push(zz as u8);
+            } else {
+                out.push(255u8);
+                out.push((zz & 0xFF) as u8);
+                out.push((zz >> 8) as u8);
+            }
+        }
+    }
+    out
+}
+
+fn decode_dem_q16_lorenzo(kind: u16, raw: &[u8]) -> Result<(GridHeader, Vec<f32>), LpkError> {
+    let hdr = GridHeader::decode(raw)?;
+    let w = hdr.width as usize;
+    let h = hdr.height as usize;
+    let count = w * h;
+
+    let mut q_buf = vec![0u16; count];
+    let mut out = Vec::with_capacity(count);
+    let mut pos = LPK_GRID_HEADER_BYTES;
+
+    for y in 0..h {
+        let row_off = y * w;
+        for x in 0..w {
+            if pos >= raw.len() {
+                return Err(LpkError::Truncated {
+                    expected: pos + 1,
+                    actual: raw.len(),
+                });
+            }
+            let b0 = raw[pos];
+            pos += 1;
+            let zz = if b0 < 255 {
+                b0 as u16
+            } else {
+                if pos + 2 > raw.len() {
+                    return Err(LpkError::Truncated {
+                        expected: pos + 2,
+                        actual: raw.len(),
+                    });
+                }
+                let v = (raw[pos] as u16) | ((raw[pos + 1] as u16) << 8);
+                pos += 2;
+                v
+            };
+
+            let idx = row_off + x;
+            let pred = lorenzo_predict_q16(&q_buf, w, x, y, idx);
+            let diff = ((zz >> 1) as i16) ^ -((zz & 1) as i16);
+            let q = pred.wrapping_add(diff as u16);
+            q_buf[idx] = q;
+            if q >= 65534u16 {
+                out.push(f32::NAN);
+            } else {
+                out.push(hdr.z_base_m + (q as f32) * hdr.z_scale_m);
+            }
+        }
+    }
+
+    if pos != raw.len() {
+        return Err(LpkError::InvalidPayloadLen {
+            kind,
+            expected: pos,
+            actual: raw.len(),
+        });
+    }
+
+    Ok((hdr, out))
+}
+
+#[inline]
+fn lorenzo_predict_q16(q_buf: &[u16], w: usize, x: usize, y: usize, idx: usize) -> u16 {
+    if y == 0 {
+        if x == 0 {
+            0
+        } else {
+            q_buf[x - 1]
+        }
+    } else if x == 0 {
+        q_buf[idx - w]
+    } else {
+        let a = q_buf[idx - 1];
+        let b = q_buf[idx - w];
+        let c = q_buf[idx - w - 1];
+        if a >= 65534 || b >= 65534 || c >= 65534 {
+            if a < 65534 {
+                a
+            } else if b < 65534 {
+                b
+            } else {
+                0
+            }
+        } else {
+            (a as i32 + b as i32 - c as i32).clamp(0, 65533) as u16
+        }
+    }
+}
+
+/// Lossless 2D LOCO-I MED predictor + ZigZag byte residual encoder for any `u8` raster plane.
+pub(crate) fn encode_u8_med_plane(data: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let count = w * h;
+    debug_assert_eq!(data.len(), count);
+    let mut out = Vec::with_capacity(count);
+    for y in 0..h {
+        let row_off = y * w;
+        for x in 0..w {
+            let idx = row_off + x;
+            let q = data[idx];
+            let pred = med_predict_u8(data, w, x, y, idx);
+            let diff = (q as i16 - pred as i16) as i8;
+            let zz = ((diff << 1) ^ (diff >> 7)) as u8;
+            out.push(zz);
+        }
+    }
+    out
+}
+
+/// Lossless 2D LOCO-I MED predictor + ZigZag byte residual decoder for any `u8` raster plane.
+pub(crate) fn decode_u8_med_plane(
+    kind: u16,
+    encoded: &[u8],
+    w: usize,
+    h: usize,
+) -> Result<Vec<u8>, LpkError> {
+    let count = w * h;
+    if encoded.len() != count {
+        return Err(LpkError::InvalidPayloadLen {
+            kind,
+            expected: count,
+            actual: encoded.len(),
+        });
+    }
+    let mut out = vec![0u8; count];
+    for y in 0..h {
+        let row_off = y * w;
+        for x in 0..w {
+            let idx = row_off + x;
+            let zz = encoded[idx];
+            let pred = med_predict_u8(&out, w, x, y, idx);
+            let diff = ((zz >> 1) as i8) ^ -((zz & 1) as i8);
+            out[idx] = pred.wrapping_add(diff as u8);
+        }
+    }
+    Ok(out)
+}
+
+#[inline]
+fn med_predict_u8(buf: &[u8], w: usize, x: usize, y: usize, idx: usize) -> u8 {
+    if y == 0 {
+        if x == 0 {
+            0
+        } else {
+            buf[x - 1]
+        }
+    } else if x == 0 {
+        buf[idx - w]
+    } else {
+        let a = buf[idx - 1] as i16;
+        let b = buf[idx - w] as i16;
+        let c = buf[idx - w - 1] as i16;
+        let p = if c >= a.max(b) {
+            a.min(b)
+        } else if c <= a.min(b) {
+            a.max(b)
+        } else {
+            a + b - c
+        };
+        p as u8
+    }
+}
+
+fn encode_canopy_u8_med(base_hdr: &GridHeader, canopy_m: &[f32]) -> Vec<u8> {
+    let w = base_hdr.width as usize;
+    let h = base_hdr.height as usize;
+    let hdr = GridHeader {
+        z_base_m: 0.0,
+        z_scale_m: 1.0,
+        mip_levels: 1,
+        ..*base_hdr
+    };
+    let mut q = Vec::with_capacity(canopy_m.len());
+    for &c in canopy_m {
+        let v = if c.is_finite() {
+            c.max(0.0).round().clamp(0.0, 255.0) as u8
+        } else {
+            0
+        };
+        q.push(v);
+    }
+    let encoded = encode_u8_med_plane(&q, w, h);
+    let mut out = Vec::with_capacity(LPK_GRID_HEADER_BYTES + encoded.len());
+    hdr.encode(&mut out);
+    out.extend_from_slice(&encoded);
+    out
+}
+
+fn decode_canopy_u8_med(kind: u16, raw: &[u8]) -> Result<(GridHeader, Vec<f32>), LpkError> {
+    let hdr = GridHeader::decode(raw)?;
+    let w = hdr.width as usize;
+    let h = hdr.height as usize;
+    let count = w * h;
+    let expected = LPK_GRID_HEADER_BYTES + count;
+    if raw.len() != expected {
+        return Err(LpkError::InvalidPayloadLen {
+            kind,
+            expected,
+            actual: raw.len(),
+        });
+    }
+    let q = decode_u8_med_plane(kind, &raw[LPK_GRID_HEADER_BYTES..], w, h)?;
+    let out = q
+        .into_iter()
+        .map(|v| hdr.z_base_m + (v as f32) * hdr.z_scale_m)
+        .collect();
+    Ok((hdr, out))
+}
+
+#[cfg(test)]
 fn encode_canopy_u8_m(base_hdr: &GridHeader, canopy_m: &[f32]) -> Vec<u8> {
     let hdr = GridHeader {
         z_base_m: 0.0,
@@ -995,6 +1312,7 @@ mod tests {
                     compress_zstd,
                     dem_q16_scale_m: 0.025,
                     compact_delta: false,
+                    include_precalc: false,
                 })
                 .expect("encode lpk");
             assert_eq!(&bytes[0..8], &LPK_MAGIC);
@@ -1045,6 +1363,7 @@ mod tests {
                 compress_zstd: true,
                 dem_q16_scale_m: 0.10,
                 compact_delta: true,
+                include_precalc: false,
             })
             .expect("encode compact lpk");
         let decoded = LocalityPack::from_bytes(&bytes).expect("decode compact lpk");
@@ -1058,5 +1377,137 @@ mod tests {
         for (&orig, &got) in pack.inner.canopy_m.iter().zip(decoded.inner.canopy_m.iter()) {
             assert!((orig - got).abs() <= 1.0, "u8 canopy err: {orig} vs {got}");
         }
+    }
+
+    #[test]
+    fn lorenzo_varint_dem_and_med_canopy_are_bit_exact_with_delta_and_u8() {
+        let pack = build_ridge_and_pillar();
+        let mut dem_with_jumps = pack.inner.dem_m.clone();
+        // Inject NaNs adjacent to sharp vertical cliff (>255 quanta) to stress 3-byte escapes & NaN guards.
+        dem_with_jumps[0] = f32::NAN;
+        dem_with_jumps[1] = 280.0;
+        dem_with_jumps[2] = 100.0;
+        dem_with_jumps[400] = f32::NAN;
+        dem_with_jumps[401] = f32::NAN;
+        dem_with_jumps[402] = 350.0;
+
+        let raw_delta = encode_dem_q16_delta(&pack.inner.header, &dem_with_jumps, 0.10);
+        let (_, dem_delta) =
+            decode_dem_q16_delta(section_kind::INNER_DEM_Q16_DELTA, &raw_delta).unwrap();
+
+        let raw_lorenzo = encode_dem_q16_lorenzo(&pack.inner.header, &dem_with_jumps, 0.10);
+        let (_, dem_lorenzo) =
+            decode_dem_q16_lorenzo(section_kind::INNER_DEM_Q16_LORENZO, &raw_lorenzo).unwrap();
+
+        assert_eq!(dem_lorenzo.len(), dem_delta.len());
+        for (i, (&a, &b)) in dem_delta.iter().zip(dem_lorenzo.iter()).enumerate() {
+            if a.is_nan() {
+                assert!(b.is_nan(), "cell {i}: expected NaN, got {b}");
+            } else {
+                assert_eq!(a.to_bits(), b.to_bits(), "cell {i}: {a} vs {b}");
+            }
+        }
+        assert!(
+            raw_lorenzo.len() < raw_delta.len(),
+            "lorenzo ({}) should be smaller than fixed 2-byte delta ({})",
+            raw_lorenzo.len(),
+            raw_delta.len()
+        );
+
+        let mut canopy_edge = pack.inner.canopy_m.clone();
+        canopy_edge[0] = 255.0;
+        canopy_edge[1] = 0.0;
+        canopy_edge[2] = 128.0;
+        canopy_edge[400] = 200.0;
+        canopy_edge[401] = 1.0;
+
+        let raw_u8 = encode_canopy_u8_m(&pack.inner.header, &canopy_edge);
+        let (_, can_u8) = decode_canopy_u8_m(section_kind::INNER_CANOPY_U8_M, &raw_u8).unwrap();
+
+        let raw_med = encode_canopy_u8_med(&pack.inner.header, &canopy_edge);
+        let (_, can_med) =
+            decode_canopy_u8_med(section_kind::INNER_CANOPY_U8_MED, &raw_med).unwrap();
+
+        assert_eq!(can_u8.len(), can_med.len());
+        for (i, (&a, &b)) in can_u8.iter().zip(can_med.iter()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "canopy cell {i}: {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn legacy_delta_sections_decode_backward_compatibly() {
+        let pack = build_ridge_and_pillar();
+        let hdr = &pack.inner.header;
+        let sections = vec![
+            (
+                section_kind::INNER_DEM_Q16_DELTA,
+                encode_dem_q16_delta(hdr, &pack.inner.dem_m, 0.10),
+            ),
+            (
+                section_kind::INNER_CANOPY_U8_M,
+                encode_canopy_u8_m(hdr, &pack.inner.canopy_m),
+            ),
+            (
+                section_kind::INNER_WALK_MASK_U8,
+                encode_walk_mask(hdr, &pack.inner.walk_mask),
+            ),
+            (
+                section_kind::METADATA_JSON,
+                serde_json::to_vec(&pack.metadata).unwrap(),
+            ),
+        ];
+
+        // Pack into minimal LPK v1 with section kinds 9, 10, 4, 8 (no section 15).
+        let data_start = align_up_8(LPK_HEADER_BYTES + sections.len() * LPK_SECTION_ENTRY_BYTES);
+        let mut cursor = data_start;
+        let mut payload = vec![0u8; data_start - (LPK_HEADER_BYTES + sections.len() * LPK_SECTION_ENTRY_BYTES)];
+        let mut toc = Vec::new();
+        for (kind, raw) in sections {
+            let crc32 = crc32fast::hash(&raw);
+            let stored_len = raw.len() as u64;
+            let offset = cursor as u64;
+            payload.extend_from_slice(&raw);
+            let padded = align_up_8(cursor + raw.len());
+            payload.resize(payload.len() + (padded - (cursor + raw.len())), 0);
+            cursor = padded;
+            toc.push(SectionEntry {
+                kind,
+                compression: compression::NONE,
+                crc32,
+                offset,
+                stored_len,
+                raw_len: stored_len,
+            });
+        }
+        let mut header = [0u8; LPK_HEADER_BYTES];
+        header[0x00..0x08].copy_from_slice(&LPK_MAGIC);
+        header[0x08..0x0A].copy_from_slice(&LPK_VERSION.to_le_bytes());
+        let sb = pack.slug.as_bytes();
+        let cl = sb.len().min(32);
+        header[0x10..0x10 + cl].copy_from_slice(&sb[..cl]);
+        header[0x30..0x38].copy_from_slice(&pack.origin.lat_deg.to_le_bytes());
+        header[0x38..0x40].copy_from_slice(&pack.origin.lon_deg.to_le_bytes());
+        header[0x40..0x48].copy_from_slice(&pack.origin.elev_orthometric_m.to_le_bytes());
+        header[0x48..0x50].copy_from_slice(&pack.origin.geoid_undulation_m.to_le_bytes());
+        header[0x50..0x58].copy_from_slice(&(LPK_HEADER_BYTES as u64).to_le_bytes());
+        header[0x58..0x5C].copy_from_slice(&(toc.len() as u32).to_le_bytes());
+        let hcrc = crc32fast::hash(&header);
+        header[0x0C..0x10].copy_from_slice(&hcrc.to_le_bytes());
+
+        let mut bytes = Vec::with_capacity(cursor);
+        bytes.extend_from_slice(&header);
+        for e in &toc {
+            bytes.extend_from_slice(&e.kind.to_le_bytes());
+            bytes.extend_from_slice(&e.compression.to_le_bytes());
+            bytes.extend_from_slice(&e.crc32.to_le_bytes());
+            bytes.extend_from_slice(&e.offset.to_le_bytes());
+            bytes.extend_from_slice(&e.stored_len.to_le_bytes());
+            bytes.extend_from_slice(&e.raw_len.to_le_bytes());
+        }
+        bytes.extend_from_slice(&payload);
+
+        let decoded = LocalityPack::from_bytes(&bytes).expect("decode legacy 9/10/4/8");
+        assert!(decoded.precalc_landmarks.is_empty());
+        assert_eq!(decoded.slug, pack.slug);
     }
 }

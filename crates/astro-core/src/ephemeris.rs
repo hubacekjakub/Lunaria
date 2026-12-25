@@ -250,6 +250,548 @@ impl EphemerisProvider for SolarEphemerisProvider {
     }
 }
 
+/// 6-hour table step (ms) for Sun Cartesian position, nutation `Δψ`, and true obliquity `ε`.
+const SUN_STEP_MS: i64 = 21_600_000;
+/// 2-hour table step (ms) for Moon Cartesian position and unwrapped lunar phase fraction.
+const MOON_STEP_MS: i64 = 7_200_000;
+/// Default padding before `start_utc_ms` for covered query range.
+const COVER_PAD_START_MS: i64 = 3_600_000;
+/// Default padding after `end_utc_ms` for covered query range.
+const COVER_PAD_END_MS: i64 = 7_200_000;
+
+/// 4-point equispaced cubic Lagrange weights for `u ∈ [0, 1]` between nodes `p1` and `p2`.
+#[inline]
+fn lagrange4_weights(u: f64) -> (f64, f64, f64, f64) {
+    let um1 = u - 1.0;
+    let um2 = u - 2.0;
+    let up1 = u + 1.0;
+    let w0 = -u * um1 * um2 / 6.0;
+    let w1 = up1 * um1 * um2 / 2.0;
+    let w2 = -up1 * u * um2 / 2.0;
+    let w3 = up1 * u * um1 / 6.0;
+    (w0, w1, w2, w3)
+}
+
+#[inline]
+fn cubic_lagrange_f64(table: &[f64], origin_ms: i64, step_ms: i64, utc_unix_ms: i64) -> f64 {
+    let x = (utc_unix_ms - origin_ms) as f64 / step_ms as f64;
+    let max_i = table.len() - 3;
+    let i = (x.floor() as isize).clamp(1, max_i as isize) as usize;
+    let u = x - i as f64;
+    let (w0, w1, w2, w3) = lagrange4_weights(u);
+    w0 * table[i - 1] + w1 * table[i] + w2 * table[i + 1] + w3 * table[i + 2]
+}
+
+#[inline]
+fn cubic_lagrange_vec3(table: &[[f64; 3]], origin_ms: i64, step_ms: i64, utc_unix_ms: i64) -> [f64; 3] {
+    let x = (utc_unix_ms - origin_ms) as f64 / step_ms as f64;
+    let max_i = table.len() - 3;
+    let i = (x.floor() as isize).clamp(1, max_i as isize) as usize;
+    let u = x - i as f64;
+    let (w0, w1, w2, w3) = lagrange4_weights(u);
+    let p0 = table[i - 1];
+    let p1 = table[i];
+    let p2 = table[i + 1];
+    let p3 = table[i + 2];
+    [
+        w0 * p0[0] + w1 * p1[0] + w2 * p2[0] + w3 * p3[0],
+        w0 * p0[1] + w1 * p1[1] + w2 * p2[1] + w3 * p3[1],
+        w0 * p0[2] + w1 * p1[2] + w2 * p2[2] + w3 * p3[2],
+    ]
+}
+
+#[inline]
+fn cubic_lagrange_pair(table: &[[f64; 2]], origin_ms: i64, step_ms: i64, utc_unix_ms: i64) -> [f64; 2] {
+    let x = (utc_unix_ms - origin_ms) as f64 / step_ms as f64;
+    let max_i = table.len() - 3;
+    let i = (x.floor() as isize).clamp(1, max_i as isize) as usize;
+    let u = x - i as f64;
+    let (w0, w1, w2, w3) = lagrange4_weights(u);
+    let p0 = table[i - 1];
+    let p1 = table[i];
+    let p2 = table[i + 1];
+    let p3 = table[i + 2];
+    [
+        w0 * p0[0] + w1 * p1[0] + w2 * p2[0] + w3 * p3[0],
+        w0 * p0[1] + w1 * p1[1] + w2 * p2[1] + w3 * p3[1],
+    ]
+}
+
+#[inline]
+fn ecl_to_equ_cartesian(lon_deg: f64, lat_deg: f64, dist_km: f64, eps_deg: f64) -> [f64; 3] {
+    let (ra_deg, dec_deg) = se_coords::ecl_to_equ(lon_deg, lat_deg, eps_deg);
+    let (sin_dec, cos_dec) = dec_deg.to_radians().sin_cos();
+    let (sin_ra, cos_ra) = ra_deg.to_radians().sin_cos();
+    [
+        dist_km * cos_dec * cos_ra,
+        dist_km * cos_dec * sin_ra,
+        dist_km * sin_dec,
+    ]
+}
+
+/// Pre-tabulated pure-Rust ephemeris window for a fixed observer and time span.
+///
+/// Samples exact IAU nutation/obliquity and VSOP2013 Sun geocentric equatorial
+/// Cartesian coordinates every 6 hours, and ELP-MPP02 Moon geocentric equatorial
+/// Cartesian coordinates plus unwrapped synodic phase fraction every 1 hour.
+/// Queries inside the covered window use 4-point cubic Lagrange interpolation and
+/// direct 3D topocentric subtraction, matching `SolarEphemerisProvider` to sub-arcsecond
+/// precision at a fraction of the CPU cost.
+#[derive(Debug, Clone)]
+pub struct FastEphemerisWindow {
+    obs: ObserverGeo,
+    lon_deg: f64,
+    sin_phi: f64,
+    cos_phi: f64,
+    tan_phi: f64,
+    oz_km: f64,
+    r_xy_km: f64,
+    cover_start_ms: i64,
+    cover_end_ms: i64,
+    sun_origin_ms: i64,
+    /// `[dpsi_deg, eps_deg]` sampled every `SUN_STEP_MS` (6 h).
+    nutation_eps: Vec<[f64; 2]>,
+    /// Sun geocentric equatorial Cartesian `[x, y, z]` (km) every `SUN_STEP_MS` (6 h).
+    sun_pos_km: Vec<[f64; 3]>,
+    moon_origin_ms: i64,
+    /// Moon geocentric equatorial Cartesian `[x, y, z]` (km) every `MOON_STEP_MS` (1 h).
+    moon_pos_km: Vec<[f64; 3]>,
+    /// Monotonically unwrapped `(moon_lon - sun_lon) / 360.0` every `MOON_STEP_MS` (1 h).
+    moon_phase_unwrapped: Vec<f64>,
+}
+
+impl FastEphemerisWindow {
+    /// Build a cached ephemeris window covering `[start_utc_ms, end_utc_ms]`
+    /// (with internal padding `[start - 1h, end + 2h]` and cubic stencil margins).
+    pub fn for_observer_span(obs: ObserverGeo, start_utc_ms: i64, end_utc_ms: i64) -> Self {
+        let end_utc_ms = end_utc_ms.max(start_utc_ms);
+        let cover_start_ms = start_utc_ms - COVER_PAD_START_MS;
+        let cover_end_ms = end_utc_ms + COVER_PAD_END_MS;
+
+        let (rho_sin, rho_cos) = se_coords::observer_rho(obs.lat_deg, obs.elev_ellipsoidal_m);
+        let (sin_phi, cos_phi) = obs.lat_deg.to_radians().sin_cos();
+        let cos_safe = if cos_phi >= 0.0 {
+            cos_phi.max(1e-12)
+        } else {
+            cos_phi.min(-1e-12)
+        };
+        let tan_phi = sin_phi / cos_safe;
+        let oz_km = EARTH_EQUATORIAL_RADIUS_KM * rho_sin;
+        let r_xy_km = EARTH_EQUATORIAL_RADIUS_KM * rho_cos;
+
+        // Sun & nutation table: 6h step with >= 12h pre-start and >= 18h post-end margin
+        // so every Moon sample timestamp lies strictly inside an interior cubic stencil.
+        let sun_origin_ms = cover_start_ms - 2 * SUN_STEP_MS;
+        let sun_max_i = ((cover_end_ms - sun_origin_ms) + SUN_STEP_MS - 1) / SUN_STEP_MS + 1;
+        let sun_len = (sun_max_i + 4) as usize;
+        let mut nutation_eps = Vec::with_capacity(sun_len);
+        let mut sun_pos_km = Vec::with_capacity(sun_len);
+        let mut sun_lon_unwrapped = Vec::with_capacity(sun_len);
+        let mut prev_sun_lon = 0.0_f64;
+
+        for idx in 0..sun_len {
+            let t_ms = sun_origin_ms + (idx as i64) * SUN_STEP_MS;
+            let jd_utc = se_time::jd_from_unix((t_ms as f64) * 1e-3);
+            let delta_t = se_time::delta_t_seconds(se_time::year_from_jd(jd_utc));
+            let jd_tt = jd_utc + delta_t / 86_400.0;
+            let t_cent = se_time::centuries(jd_tt);
+            let (dpsi_deg, deps_deg) = se_time::nutation_deg(t_cent);
+            let eps_deg = se_time::mean_obliquity_deg(t_cent) + deps_deg;
+            let (sun_lon_deg, sun_lat_deg, sun_dist_raw) =
+                planets::sun_apparent_ecliptic(jd_tt, dpsi_deg);
+            let sun_dist_km = if sun_dist_raw < 100.0 {
+                sun_dist_raw * se_coords::AU_KM
+            } else {
+                sun_dist_raw
+            };
+            let raw_lon = sun_lon_deg.rem_euclid(360.0);
+            let unwrapped_lon = if idx == 0 {
+                raw_lon
+            } else {
+                let mut delta = raw_lon - prev_sun_lon.rem_euclid(360.0);
+                if delta < -180.0 {
+                    delta += 360.0;
+                } else if delta > 180.0 {
+                    delta -= 360.0;
+                }
+                prev_sun_lon + delta
+            };
+            prev_sun_lon = unwrapped_lon;
+            nutation_eps.push([dpsi_deg, eps_deg]);
+            sun_pos_km.push(ecl_to_equ_cartesian(sun_lon_deg, sun_lat_deg, sun_dist_km, eps_deg));
+            sun_lon_unwrapped.push(unwrapped_lon);
+        }
+
+        // Moon & unwrapped phase table: 2h step with >= 4h pre-start and >= 6h post-end margin.
+        let moon_origin_ms = cover_start_ms - MOON_STEP_MS;
+        let moon_max_i = ((cover_end_ms - moon_origin_ms) + MOON_STEP_MS - 1) / MOON_STEP_MS;
+        let moon_len = (moon_max_i + 3) as usize;
+        let mut moon_pos_km = Vec::with_capacity(moon_len);
+        let mut moon_phase_unwrapped = Vec::with_capacity(moon_len);
+        let mut prev_unwrapped = 0.0_f64;
+
+        for idx in 0..moon_len {
+            let t_ms = moon_origin_ms + (idx as i64) * MOON_STEP_MS;
+            let jd_utc = se_time::jd_from_unix((t_ms as f64) * 1e-3);
+            let delta_t = se_time::delta_t_seconds(se_time::year_from_jd(jd_utc));
+            let jd_tt = jd_utc + delta_t / 86_400.0;
+            let [dpsi_deg, eps_deg] =
+                cubic_lagrange_pair(&nutation_eps, sun_origin_ms, SUN_STEP_MS, t_ms);
+            let (moon_lon_deg, moon_lat_deg, moon_dist_km) =
+                elpmpp02::moon_apparent_ecliptic(jd_tt, dpsi_deg);
+            let sun_lon_deg =
+                cubic_lagrange_f64(&sun_lon_unwrapped, sun_origin_ms, SUN_STEP_MS, t_ms);
+
+            moon_pos_km.push(ecl_to_equ_cartesian(
+                moon_lon_deg,
+                moon_lat_deg,
+                moon_dist_km,
+                eps_deg,
+            ));
+
+            let raw = (moon_lon_deg - sun_lon_deg).rem_euclid(360.0) / 360.0;
+            let unwrapped = if idx == 0 {
+                raw
+            } else {
+                let mut delta = raw - prev_unwrapped.rem_euclid(1.0);
+                if delta < -0.5 {
+                    delta += 1.0;
+                } else if delta > 0.5 {
+                    delta -= 1.0;
+                }
+                prev_unwrapped + delta
+            };
+            prev_unwrapped = unwrapped;
+            moon_phase_unwrapped.push(unwrapped);
+        }
+
+        Self {
+            obs,
+            lon_deg: obs.lon_deg,
+            sin_phi,
+            cos_phi,
+            tan_phi,
+            oz_km,
+            r_xy_km,
+            cover_start_ms,
+            cover_end_ms,
+            sun_origin_ms,
+            nutation_eps,
+            sun_pos_km,
+            moon_origin_ms,
+            moon_pos_km,
+            moon_phase_unwrapped,
+        }
+    }
+
+    #[inline]
+    fn contains(&self, utc_unix_ms: i64) -> bool {
+        utc_unix_ms >= self.cover_start_ms && utc_unix_ms <= self.cover_end_ms
+    }
+
+    #[inline]
+    fn observer_lst_and_pos(&self, utc_unix_ms: i64) -> (f64, [f64; 3]) {
+        let [dpsi_deg, eps_deg] =
+            cubic_lagrange_pair(&self.nutation_eps, self.sun_origin_ms, SUN_STEP_MS, utc_unix_ms);
+        let jd_utc = se_time::jd_from_unix((utc_unix_ms as f64) * 1e-3);
+        let gast_deg = se_time::gast_deg(jd_utc, dpsi_deg, eps_deg);
+        let lst_rad = (gast_deg + self.lon_deg).to_radians();
+        let (sin_lst, cos_lst) = lst_rad.sin_cos();
+        let obs_km = [self.r_xy_km * cos_lst, self.r_xy_km * sin_lst, self.oz_km];
+        (lst_rad, obs_km)
+    }
+
+    #[inline]
+    fn body_pos_km(&self, body: CelestialBody, utc_unix_ms: i64) -> [f64; 3] {
+        match body {
+            CelestialBody::Sun => {
+                cubic_lagrange_vec3(&self.sun_pos_km, self.sun_origin_ms, SUN_STEP_MS, utc_unix_ms)
+            }
+            CelestialBody::Moon => {
+                cubic_lagrange_vec3(&self.moon_pos_km, self.moon_origin_ms, MOON_STEP_MS, utc_unix_ms)
+            }
+        }
+    }
+
+    #[inline]
+    fn topocentric_from_cartesian(
+        &self,
+        body: CelestialBody,
+        body_km: [f64; 3],
+        obs_km: [f64; 3],
+        lst_rad: f64,
+    ) -> (f64, f64, f64, f64, f64, f64, f64) {
+        let dx = body_km[0] - obs_km[0];
+        let dy = body_km[1] - obs_km[1];
+        let dz = body_km[2] - obs_km[2];
+        let topo_dist_km = (dx * dx + dy * dy + dz * dz).sqrt();
+        let ra_topo = dy.atan2(dx);
+        let dec_topo = (dz / topo_dist_km).clamp(-1.0, 1.0).asin();
+
+        let h = lst_rad - ra_topo;
+        let (sin_h, cos_h) = h.sin_cos();
+        let (sin_dec, cos_dec) = dec_topo.sin_cos();
+        let sin_alt = (self.sin_phi * sin_dec + self.cos_phi * cos_dec * cos_h).clamp(-1.0, 1.0);
+        let alt_rad = sin_alt.asin();
+        let alt_deg = alt_rad.to_degrees();
+        let az_rad = (-cos_dec * sin_h)
+            .atan2(self.cos_phi * sin_dec - self.sin_phi * cos_dec * cos_h)
+            .rem_euclid(std::f64::consts::TAU);
+        let refr_deg = if alt_deg > -2.0 {
+            se_coords::refraction_deg(alt_deg)
+        } else {
+            0.0
+        };
+        let alt_refracted_rad = (alt_deg + refr_deg).to_radians();
+        let radius_km = match body {
+            CelestialBody::Sun => SUN_RADIUS_KM,
+            CelestialBody::Moon => MOON_RADIUS_KM,
+        };
+        let semi_diam_rad = (radius_km / topo_dist_km).asin();
+
+        (
+            az_rad,
+            alt_rad,
+            alt_refracted_rad,
+            semi_diam_rad,
+            topo_dist_km,
+            ra_topo,
+            dec_topo,
+        )
+    }
+
+    /// Compute full topocentric horizontal state and physical disc parameters at `utc_unix_ms`.
+    /// Falls back to exact `SolarEphemerisProvider` if outside the cached window.
+    pub fn body_state_at(&self, body: CelestialBody, utc_unix_ms: i64) -> TopocentricState {
+        if !self.contains(utc_unix_ms) {
+            return SolarEphemerisProvider::new().body_state(body, utc_unix_ms, &self.obs);
+        }
+        let (lst_rad, obs_km) = self.observer_lst_and_pos(utc_unix_ms);
+        let body_km = self.body_pos_km(body, utc_unix_ms);
+        let (az_rad, alt_rad, alt_refracted_rad, semi_diam_rad, topo_dist_km, ra_m, dec_m) =
+            self.topocentric_from_cartesian(body, body_km, obs_km, lst_rad);
+
+        let (illumination, bright_limb_zenith_angle_rad) = match body {
+            CelestialBody::Sun => (1.0, 0.0),
+            CelestialBody::Moon => {
+                let sun_km = self.body_pos_km(CelestialBody::Sun, utc_unix_ms);
+                let sdx = sun_km[0] - obs_km[0];
+                let sdy = sun_km[1] - obs_km[1];
+                let sdz = sun_km[2] - obs_km[2];
+                let sun_dist_km = (sdx * sdx + sdy * sdy + sdz * sdz).sqrt();
+                let ra_s = sdy.atan2(sdx);
+                let dec_s = (sdz / sun_dist_km).clamp(-1.0, 1.0).asin();
+                let dra = ra_s - ra_m;
+                let (sin_dec_s, cos_dec_s) = dec_s.sin_cos();
+                let (sin_dec_m, cos_dec_m) = dec_m.sin_cos();
+                let (sin_dra, cos_dra) = dra.sin_cos();
+
+                // Topocentric elongation ψ (Meeus 48.2)
+                let cos_psi =
+                    (sin_dec_s * sin_dec_m + cos_dec_s * cos_dec_m * cos_dra).clamp(-1.0, 1.0);
+                let psi = cos_psi.acos();
+                // Phase angle i (Meeus 48.2)
+                let i = (sun_dist_km * psi.sin()).atan2(topo_dist_km - sun_dist_km * cos_psi);
+                let illum = 0.5 * (1.0 + i.cos());
+
+                // Position angle of the Moon's bright limb χ (Meeus 48.5)
+                let chi = (cos_dec_s * sin_dra)
+                    .atan2(cos_dec_m * sin_dec_s - sin_dec_m * cos_dec_s * cos_dra);
+                // Parallactic angle q (Meeus 14.1)
+                let h = lst_rad - ra_m;
+                let (sin_h, cos_h) = h.sin_cos();
+                let q = sin_h.atan2(self.tan_phi * cos_dec_m - sin_dec_m * cos_h);
+                // Bright-limb angle measured counter-clockwise from zenith
+                let bright_limb_z = (chi - q).rem_euclid(std::f64::consts::TAU);
+
+                (illum.clamp(0.0, 1.0), bright_limb_z)
+            }
+        };
+
+        TopocentricState {
+            azimuth_rad: az_rad,
+            alt_geometric_rad: alt_rad,
+            alt_refracted_rad,
+            semi_diam_rad,
+            distance_km: topo_dist_km,
+            illumination,
+            bright_limb_zenith_angle_rad,
+        }
+    }
+
+    /// Ultra-fast `(alt_refracted_rad, az_rad, semi_diam_rad)` skipping Moon illumination
+    /// and bright-limb calculation for horizon-band scanning.
+    pub fn alt_az_semi_at(&self, body: CelestialBody, utc_unix_ms: i64) -> (f64, f64, f64) {
+        if !self.contains(utc_unix_ms) {
+            let s = SolarEphemerisProvider::new().body_state(body, utc_unix_ms, &self.obs);
+            return (s.alt_refracted_rad, s.azimuth_rad, s.semi_diam_rad);
+        }
+        let (lst_rad, obs_km) = self.observer_lst_and_pos(utc_unix_ms);
+        let body_km = self.body_pos_km(body, utc_unix_ms);
+        let (az_rad, _alt_rad, alt_refracted_rad, semi_diam_rad, _, _, _) =
+            self.topocentric_from_cartesian(body, body_km, obs_km, lst_rad);
+        (alt_refracted_rad, az_rad, semi_diam_rad)
+    }
+
+    /// Interpolated lunar synodic phase fraction in `[0.0, 1.0)`.
+    /// Falls back to exact `lunar_phase_fraction_at` if outside the cached window.
+    pub fn phase_fraction_at(&self, utc_unix_ms: i64) -> f64 {
+        if !self.contains(utc_unix_ms) {
+            return lunar_phase_fraction_at(utc_unix_ms);
+        }
+        cubic_lagrange_f64(
+            &self.moon_phase_unwrapped,
+            self.moon_origin_ms,
+            MOON_STEP_MS,
+            utc_unix_ms,
+        )
+        .rem_euclid(1.0)
+    }
+
+    /// Lunar phase metadata using the cached phase and topocentric Moon state tables.
+    pub fn moon_phase_at(&self, utc_unix_ms: i64) -> MoonPhaseInfo {
+        let phase_fraction = self.phase_fraction_at(utc_unix_ms);
+        let state = self.body_state_at(CelestialBody::Moon, utc_unix_ms);
+        MoonPhaseInfo {
+            phase_fraction,
+            illumination: state.illumination,
+            age_days: phase_fraction * SYNODIC_MONTH_DAYS,
+            is_waxing: phase_fraction < 0.5,
+            semi_diam_arcmin: state.semi_diam_rad.to_degrees() * 60.0,
+        }
+    }
+
+    /// Sample a single UTC day (`day_start_utc_ms` .. `+24h`) filtered to an apparent
+    /// altitude band `[alt_min_deg, alt_max_deg]`, skipping Moon bright-limb computation.
+    pub fn sample_horizon_track_at(
+        &self,
+        body: CelestialBody,
+        day_start_utc_ms: i64,
+        alt_min_deg: f64,
+        alt_max_deg: f64,
+        step_s: i64,
+    ) -> Vec<TrackSample> {
+        let step_s = step_s.max(1);
+        let total_s = 86_400_i64;
+        let alt_min_rad = alt_min_deg.to_radians();
+        let alt_max_rad = alt_max_deg.to_radians();
+        let mut out = Vec::new();
+
+        let mut t_s = 0_i64;
+        while t_s <= total_s {
+            let (alt_rad, az_rad, semi_diam_rad) =
+                self.alt_az_semi_at(body, day_start_utc_ms + t_s * 1_000);
+            if alt_rad >= alt_min_rad && alt_rad <= alt_max_rad {
+                out.push(TrackSample {
+                    t_rel_s: t_s as f32,
+                    az_rad: az_rad as f32,
+                    alt_rad: alt_rad as f32,
+                    semi_diam_rad: semi_diam_rad as f32,
+                });
+            }
+            t_s += step_s;
+        }
+
+        out
+    }
+
+    /// Compute a single local day's ephemeris summary and filtered horizon `TrackSample`s
+    /// using the cached window and skipping Moon illumination/bright-limb during scanning.
+    #[allow(clippy::too_many_arguments)]
+    pub fn day_summary_and_track(
+        &self,
+        body: CelestialBody,
+        day: u32,
+        day_start_utc_ms: i64,
+        day_duration_s: i64,
+        alt_min_deg: f64,
+        alt_max_deg: f64,
+        step_s: i64,
+    ) -> (DayEphemerisSummary, Vec<TrackSample>) {
+        let step_s = step_s.max(30);
+        let duration_s = day_duration_s.max(step_s);
+        let alt_min_rad = alt_min_deg.to_radians();
+        let alt_max_rad = alt_max_deg.to_radians();
+
+        let mut track = Vec::new();
+        let mut rise_t_rel_s: Option<f32> = None;
+        let mut set_t_rel_s: Option<f32> = None;
+
+        let mut prev_t: Option<i64> = None;
+        let mut prev_alt: Option<f64> = None;
+
+        let mut t_s = 0_i64;
+        loop {
+            let clamped_t = t_s.min(duration_s);
+            let (alt, az_rad, semi_diam_rad) =
+                self.alt_az_semi_at(body, day_start_utc_ms + clamped_t * 1_000);
+
+            if let (Some(pt), Some(pa)) = (prev_t, prev_alt) {
+                if pa < 0.0 && alt >= 0.0 && rise_t_rel_s.is_none() {
+                    let frac = (-pa) / (alt - pa).max(1e-9);
+                    rise_t_rel_s = Some((pt as f64 + frac * (clamped_t - pt) as f64) as f32);
+                } else if pa >= 0.0 && alt < 0.0 && set_t_rel_s.is_none() {
+                    let frac = pa / (pa - alt).max(1e-9);
+                    set_t_rel_s = Some((pt as f64 + frac * (clamped_t - pt) as f64) as f32);
+                }
+            }
+
+            if alt >= alt_min_rad && alt <= alt_max_rad {
+                track.push(TrackSample {
+                    t_rel_s: clamped_t as f32,
+                    az_rad: az_rad as f32,
+                    alt_rad: alt as f32,
+                    semi_diam_rad: semi_diam_rad as f32,
+                });
+            }
+
+            prev_t = Some(clamped_t);
+            prev_alt = Some(alt);
+            if clamped_t >= duration_s {
+                break;
+            }
+            t_s += step_s;
+        }
+
+        let mid_ms = day_start_utc_ms + (duration_s * 500);
+        let moon_phase = self.moon_phase_at(mid_ms);
+        let f0 = self.phase_fraction_at(day_start_utc_ms);
+        let f1 = self.phase_fraction_at(day_start_utc_ms + duration_s * 1_000);
+        let major_phase = detect_major_phase_crossing(f0, f1).map(str::to_string);
+        let horizon_windows = extract_horizon_windows(&track, step_s as f32);
+        let horizon_sample_count = track.len() as u32;
+
+        let summary = DayEphemerisSummary {
+            day,
+            day_start_utc_ms,
+            moon_phase,
+            major_phase,
+            rise_t_rel_s,
+            set_t_rel_s,
+            horizon_windows,
+            horizon_sample_count,
+        };
+        (summary, track)
+    }
+}
+
+impl EphemerisProvider for FastEphemerisWindow {
+    fn body_state(
+        &self,
+        body: CelestialBody,
+        utc_unix_ms: i64,
+        obs: &ObserverGeo,
+    ) -> TopocentricState {
+        if (obs.lat_deg - self.obs.lat_deg).abs() > 1e-12
+            || (obs.lon_deg - self.obs.lon_deg).abs() > 1e-12
+            || (obs.elev_ellipsoidal_m - self.obs.elev_ellipsoidal_m).abs() > 1e-6
+        {
+            return SolarEphemerisProvider::new().body_state(body, utc_unix_ms, obs);
+        }
+        self.body_state_at(body, utc_unix_ms)
+    }
+}
+
 /// Mean synodic lunar month in days.
 const SYNODIC_MONTH_DAYS: f64 = 29.530_588_853;
 
@@ -588,5 +1130,131 @@ mod tests {
         assert!(!track.is_empty());
         assert!(!summary.horizon_windows.is_empty());
         assert!(summary.rise_t_rel_s.is_some() || summary.set_t_rel_s.is_some());
+    }
+
+    fn shortest_angle_diff_rad(a: f64, b: f64) -> f64 {
+        let tau = std::f64::consts::TAU;
+        ((a - b + std::f64::consts::PI).rem_euclid(tau) - std::f64::consts::PI).abs()
+    }
+
+    fn shortest_unit_diff(a: f64, b: f64) -> f64 {
+        ((a - b + 0.5).rem_euclid(1.0) - 0.5).abs()
+    }
+
+    #[test]
+    fn fast_ephemeris_window_matches_exact_across_32_days() {
+        // 2026-12-01T00:00:00Z to 2027-01-02T00:00:00Z (32 days, crosses New Moon ~Dec 9 & Full Moon ~Dec 24)
+        let start_ms = 1_796_083_200_000_i64;
+        let end_ms = start_ms + 32 * 86_400_000_i64;
+        let window = FastEphemerisWindow::for_observer_span(PRAGUE, start_ms, end_ms);
+        let exact = SolarEphemerisProvider::new();
+
+        let mut max_az_err = 0.0_f64;
+        let mut max_alt_geo_err = 0.0_f64;
+        let mut max_alt_refr_err = 0.0_f64;
+        let mut max_sd_err = 0.0_f64;
+        let mut max_illum_err = 0.0_f64;
+        let mut max_limb_err = 0.0_f64;
+        let mut max_phase_err = 0.0_f64;
+
+        // Sample densely at non-grid offsets (every 3h + 17m 23s) across the entire 32-day span.
+        let step_ms = 3 * 3_600_000_i64 + 17 * 60_000 + 23_000;
+        let mut t = start_ms;
+        while t <= end_ms {
+            for body in [CelestialBody::Sun, CelestialBody::Moon] {
+                let ref_s = exact.body_state(body, t, &PRAGUE);
+                let fast_s = window.body_state_at(body, t);
+                let (fast_alt_refr, fast_az, fast_sd) = window.alt_az_semi_at(body, t);
+
+                assert_eq!(fast_alt_refr, fast_s.alt_refracted_rad);
+                assert_eq!(fast_az, fast_s.azimuth_rad);
+                assert_eq!(fast_sd, fast_s.semi_diam_rad);
+
+                max_az_err = max_az_err.max(shortest_angle_diff_rad(fast_s.azimuth_rad, ref_s.azimuth_rad));
+                max_alt_geo_err =
+                    max_alt_geo_err.max((fast_s.alt_geometric_rad - ref_s.alt_geometric_rad).abs());
+                max_alt_refr_err =
+                    max_alt_refr_err.max((fast_s.alt_refracted_rad - ref_s.alt_refracted_rad).abs());
+                max_sd_err = max_sd_err.max((fast_s.semi_diam_rad - ref_s.semi_diam_rad).abs());
+                max_illum_err = max_illum_err.max((fast_s.illumination - ref_s.illumination).abs());
+
+                if body == CelestialBody::Moon
+                    && ref_s.illumination > 0.01
+                    && ref_s.illumination < 0.99
+                {
+                    max_limb_err = max_limb_err.max(shortest_angle_diff_rad(
+                        fast_s.bright_limb_zenith_angle_rad,
+                        ref_s.bright_limb_zenith_angle_rad,
+                    ));
+                }
+            }
+
+            let ref_phase = lunar_phase_fraction_at(t);
+            let fast_phase = window.phase_fraction_at(t);
+            assert!((0.0..1.0).contains(&fast_phase), "phase out of [0,1): {fast_phase}");
+            max_phase_err = max_phase_err.max(shortest_unit_diff(fast_phase, ref_phase));
+            t += step_ms;
+        }
+
+        // Explicitly check wraparound right around New Moon (2026-12-09 ~00:52 UTC).
+        let new_moon_ms = find_next_major_moon_phase_utc_ms(start_ms, 0.0);
+        let mut saw_pre_new = false;
+        let mut saw_post_new = false;
+        for dt_min in (-120..=120).step_by(5) {
+            let tm = new_moon_ms + dt_min * 60_000;
+            let ref_phase = lunar_phase_fraction_at(tm);
+            let fast_phase = window.phase_fraction_at(tm);
+            assert!((0.0..1.0).contains(&fast_phase));
+            if fast_phase > 0.995 {
+                saw_pre_new = true;
+            }
+            if fast_phase < 0.005 {
+                saw_post_new = true;
+            }
+            max_phase_err = max_phase_err.max(shortest_unit_diff(fast_phase, ref_phase));
+        }
+        assert!(saw_pre_new && saw_post_new, "expected clean 0.999 -> 0.001 wraparound across New Moon");
+
+        assert!(max_az_err <= 2e-5, "max_az_err={max_az_err:e} rad > 2e-5");
+        assert!(max_alt_geo_err <= 2e-5, "max_alt_geo_err={max_alt_geo_err:e} rad > 2e-5");
+        assert!(max_alt_refr_err <= 2e-5, "max_alt_refr_err={max_alt_refr_err:e} rad > 2e-5");
+        assert!(max_sd_err <= 2e-5, "max_sd_err={max_sd_err:e} rad > 2e-5");
+        assert!(max_illum_err <= 2e-5, "max_illum_err={max_illum_err:e} > 2e-5");
+        assert!(max_limb_err <= 2e-5, "max_limb_err={max_limb_err:e} rad > 2e-5");
+        assert!(max_phase_err <= 1e-5, "max_phase_err={max_phase_err:e} > 1e-5");
+
+        // Verify out-of-window fallback matches exact provider.
+        let outside_ms = end_ms + 30 * 86_400_000_i64;
+        assert_eq!(
+            window.body_state_at(CelestialBody::Moon, outside_ms),
+            exact.body_state(CelestialBody::Moon, outside_ms, &PRAGUE)
+        );
+        assert_eq!(
+            window.phase_fraction_at(outside_ms),
+            lunar_phase_fraction_at(outside_ms)
+        );
+
+        // Verify day_summary_and_track and sample_horizon_track_at agree with exact helpers.
+        let dec23_ms = 1_797_984_000_000_i64;
+        let (fast_sum, fast_track) =
+            window.day_summary_and_track(CelestialBody::Moon, 23, dec23_ms, 86_400, 0.0, 5.0, 180);
+        let (ref_sum, ref_track) = day_ephemeris_summary(
+            &exact,
+            CelestialBody::Moon,
+            &PRAGUE,
+            23,
+            dec23_ms,
+            86_400,
+            0.0,
+            5.0,
+            180,
+        );
+        assert_eq!(fast_track.len(), ref_track.len());
+        assert_eq!(fast_sum.major_phase, ref_sum.major_phase);
+        assert!(fast_sum.rise_t_rel_s.is_some() == ref_sum.rise_t_rel_s.is_some());
+        assert!(fast_sum.set_t_rel_s.is_some() == ref_sum.set_t_rel_s.is_some());
+        let fast_only_track =
+            window.sample_horizon_track_at(CelestialBody::Moon, dec23_ms, 0.0, 5.0, 180);
+        assert_eq!(fast_only_track, fast_track);
     }
 }

@@ -3,6 +3,7 @@
     DayAlignmentSummary,
     DayEphemerisSummary,
     InverseParams,
+    MonthCalendarSweep,
   } from '../compute/types';
   import {
     czechDayBoundsUtc,
@@ -53,6 +54,16 @@
       altMin: number,
       altMax: number
     ) => Promise<DayAlignmentSummary[]>;
+    getMonthCalendarSweep?: (
+      params: InverseParams | null,
+      dayStarts: number[],
+      dayDurations: number[],
+      lat: number,
+      lon: number,
+      elev: number,
+      altMin: number,
+      altMax: number
+    ) => Promise<MonthCalendarSweep>;
     findNextFullMoonUtcMs: (fromUtcMs: number) => number;
     ontoggle: (open: boolean) => void;
     ondatechange: (nextDateStr: string) => void;
@@ -73,6 +84,7 @@
     inverseParams,
     getMonthEphemeris,
     scoreDaysAlignment,
+    getMonthCalendarSweep,
     findNextFullMoonUtcMs,
     ontoggle,
     ondatechange,
@@ -186,7 +198,42 @@
       void (async () => {
         if (gen !== sweepGen || !open) return;
 
-        // Stage 1: Off-thread Moon phases & rise/set times.
+        // Fast single-window combined sweep (both Moon phases + optional alignment scores in one pass).
+        if (getMonthCalendarSweep) {
+          try {
+            const needAlign = Boolean(paramsSnapshot && !cachedAlign);
+            const res = await getMonthCalendarSweep(
+              needAlign ? paramsSnapshot : null,
+              starts,
+              durations,
+              obsLatDeg,
+              obsLonDeg,
+              obsElevOrthoM,
+              altMinDeg,
+              altMaxDeg
+            );
+            if (gen !== sweepGen || !open) return;
+            ephemCache.set(ephemKey, res.ephemeris);
+            monthEphemeris = res.ephemeris;
+            if (needAlign) {
+              const accum: Record<number, DayAlignmentSummary> = {};
+              for (const item of res.alignments) {
+                accum[item.day] = item;
+              }
+              alignCache.set(fullKey, accum);
+              monthAlignments = accum;
+              sweepProgress = totalDays;
+            }
+          } finally {
+            if (gen === sweepGen) {
+              loadingEphem = false;
+              sweeping = false;
+            }
+          }
+          return;
+        }
+
+        // Fallback Stage 1: Off-thread Moon phases & rise/set times.
         if (!cachedEphem) {
           try {
             const ephem = await getMonthEphemeris(
