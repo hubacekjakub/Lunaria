@@ -103,6 +103,17 @@ test.describe('Lunaria Mobile UI/UX & Occluded Viewfinder', () => {
       expect(box && box.x >= 0 && box.x + box.width <= 393).toBe(true);
     }
 
+    // Event-focused scrubber controls (sparkline + nudge steppers) visible and non-overlapping.
+    const sparkline = page.getByTestId('day-sparkline');
+    const nudgeBack = page.getByTestId('nudge-back');
+    const nudgeFwd = page.getByTestId('nudge-fwd');
+    await expect(sparkline).toBeVisible();
+    await expect(nudgeBack).toBeVisible();
+    await expect(nudgeFwd).toBeVisible();
+    const nbBox = await nudgeBack.boundingBox();
+    const nfBox = await nudgeFwd.boundingBox();
+    expect(nbBox && nfBox && !overlaps(nbBox, nfBox), 'nudge buttons should not overlap').toBe(true);
+
     // All 4 focal chips are clickable and update vFOV cleanly.
     const chips = pip.locator('.focal-chips button');
     await expect(chips).toHaveCount(4);

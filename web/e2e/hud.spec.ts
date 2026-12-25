@@ -213,18 +213,33 @@ test.describe('Lunaria Phase 5 — Real Dates, Calendar, Horizon Timeline & Dual
     await bar.getByRole('button', { name: 'Shoot This' }).click();
     await expect(bar.getByRole('button', { name: 'Shoot This' })).toHaveClass(/active/);
 
-    // Switch back to Stand Here and test Zoom ±90m + Snap t* + lens slider.
+    // Switch back to Stand Here and test Event-Focused scrubber, mini 24h sparkline, nudge steppers & 24h toggle.
     await bar.getByRole('button', { name: 'Stand Here' }).click();
     const utcLabel = page.getByTestId('scrubber-utc');
     const initialUtc = await utcLabel.textContent();
 
-    await page.getByRole('button', { name: 'Zoom ±90m' }).click();
+    await expect(page.getByTestId('day-sparkline')).toBeVisible();
     const slider = page.locator('#time-slider');
-    const min = Number(await slider.getAttribute('min'));
-    await slider.fill(String(min + 300));
+    const eventMin = Number(await slider.getAttribute('min'));
+    const eventMax = Number(await slider.getAttribute('max'));
+    expect(eventMax - eventMin, 'event-focused slider should span < 4 hours').toBeLessThan(4 * 3600);
+
+    // Fine nudge forward and snap back to t*.
+    await page.getByTestId('nudge-fwd').click();
     expect(await utcLabel.textContent()).not.toBe(initialUtc);
     await page.getByRole('button', { name: 'Snap t*' }).click();
     await expect(utcLabel).toHaveText(initialUtc!);
+
+    // Toggle to full 24h view and back to Event View.
+    await page.getByTestId('timeline-mode-btn').click();
+    await expect(page.getByTestId('timeline-mode-btn')).toHaveText('Event View');
+    const fullSpan = Number(await slider.getAttribute('max')) - Number(await slider.getAttribute('min'));
+    expect(fullSpan, '24h view slider should span >= 23 hours').toBeGreaterThanOrEqual(23 * 3600);
+
+    await page.getByTestId('timeline-mode-btn').click();
+    await expect(page.getByTestId('timeline-mode-btn')).toHaveText('24h View');
+    const zoomedSpan = Number(await slider.getAttribute('max')) - Number(await slider.getAttribute('min'));
+    expect(zoomedSpan).toBeLessThan(4 * 3600);
 
     await page.locator('#focal-mm').fill('600');
     await expect(page.locator('.pip-title')).toContainText('600 mm');

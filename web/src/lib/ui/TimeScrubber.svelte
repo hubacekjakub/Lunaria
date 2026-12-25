@@ -3,6 +3,11 @@
   import type { HorizonWindow, TopocentricState } from '../compute/types';
   import { formatPragueClock, formatPragueTime } from '../time/czech-time';
 
+  interface AltSample {
+    tRelS: number;
+    altDeg: number;
+  }
+
   interface Props {
     dayStartUtcMs: number;
     dayDurationS: number;
@@ -11,6 +16,8 @@
     windowMaxS: number;
     zoomed: boolean;
     horizonWindows: HorizonWindow[];
+    dayAltProfile?: AltSample[];
+    focalMm?: number;
     snappedTRelS: number | null;
     bodyState: TopocentricState | null;
     ontimechange: (nextTRelS: number) => void;
@@ -18,6 +25,13 @@
     ontogglezoom: () => void;
     onheightchange?: (h: number) => void;
   }
+
+  const WINDOW_PAD_S = 900; // ±15 min around the active horizon event
+  const SNAP_EXPAND_S = 1800; // expand minimally to keep nearby t* inside track
+  const SPARK_W = 1000;
+  const SPARK_H = 24;
+  const SPARK_ALT_MIN = -30;
+  const SPARK_ALT_MAX = 65;
 
   let {
     dayStartUtcMs,
@@ -27,6 +41,8 @@
     windowMaxS,
     zoomed,
     horizonWindows,
+    dayAltProfile = [],
+    focalMm = 300,
     snappedTRelS,
     bodyState,
     ontimechange,
@@ -65,18 +81,65 @@
     return `${hh}:${mm}:${ss} UTC`;
   }
 
-  const spanMinS = $derived(zoomed ? windowMinS : 0);
-  const spanMaxS = $derived(zoomed ? windowMaxS : dayDurationS);
+  function clamp(val: number, min: number, max: number): number {
+    return Math.max(min, Math.min(max, val));
+  }
+
+  function sparkAltToY(altDeg: number): number {
+    const clamped = clamp(altDeg, SPARK_ALT_MIN, SPARK_ALT_MAX);
+    const t = (clamped - SPARK_ALT_MIN) / (SPARK_ALT_MAX - SPARK_ALT_MIN);
+    return SPARK_H - 2 - t * (SPARK_H - 4);
+  }
+
+  const activeWindowIdx = $derived.by(() => {
+    if (horizonWindows.length === 0) return -1;
+    const containing = horizonWindows.findIndex(
+      (w) => timeRelS >= w.start_t_rel_s - WINDOW_PAD_S && timeRelS <= w.end_t_rel_s + WINDOW_PAD_S
+    );
+    if (containing >= 0) return containing;
+    let bestIdx = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < horizonWindows.length; i++) {
+      const mid = (horizonWindows[i].start_t_rel_s + horizonWindows[i].end_t_rel_s) * 0.5;
+      const dist = Math.abs(timeRelS - mid);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  });
+
+  const activeSpan = $derived.by(() => {
+    if (!zoomed) return { min: 0, max: dayDurationS };
+    if (activeWindowIdx >= 0) {
+      const w = horizonWindows[activeWindowIdx];
+      let min = Math.max(0, Math.floor((w.start_t_rel_s - WINDOW_PAD_S) / 60) * 60);
+      let max = Math.min(dayDurationS, Math.ceil((w.end_t_rel_s + WINDOW_PAD_S) / 60) * 60);
+      if (snappedTRelS !== null) {
+        if (snappedTRelS < min && min - snappedTRelS <= SNAP_EXPAND_S) {
+          min = Math.max(0, Math.floor(snappedTRelS / 60) * 60 - 60);
+        } else if (snappedTRelS > max && snappedTRelS - max <= SNAP_EXPAND_S) {
+          max = Math.min(dayDurationS, Math.ceil(snappedTRelS / 60) * 60 + 60);
+        }
+      }
+      return { min, max: Math.max(min + 60, max) };
+    }
+    return { min: windowMinS, max: Math.max(windowMinS + 60, windowMaxS) };
+  });
+
+  const spanMinS = $derived(activeSpan.min);
+  const spanMaxS = $derived(activeSpan.max);
   const spanLen = $derived(Math.max(1, spanMaxS - spanMinS));
+  const sliderStep = $derived(zoomed ? (focalMm >= 400 ? 5 : 10) : 60);
+  const nudgeStepS = $derived(focalMm >= 400 ? 15 : 30);
 
   const currentMs = $derived(dayStartUtcMs + Math.round(timeRelS) * 1000);
-  const isSnapped = $derived(snappedTRelS !== null && Math.abs(timeRelS - snappedTRelS) <= 30);
+  const isSnapped = $derived(snappedTRelS !== null && Math.abs(timeRelS - snappedTRelS) < 5);
   const bodyAzDeg = $derived(bodyState ? (bodyState.azimuth_rad * 180) / Math.PI : null);
   const bodyAltDeg = $derived(bodyState ? (bodyState.alt_refracted_rad * 180) / Math.PI : null);
   const snapPct = $derived(
-    snappedTRelS !== null
-      ? ((snappedTRelS - spanMinS) / spanLen) * 100
-      : null
+    snappedTRelS !== null ? ((snappedTRelS - spanMinS) / spanLen) * 100 : null
   );
 
   // Project pre-calculated "close to horizon" windows onto the active slider span.
@@ -87,7 +150,7 @@
       const e = Math.min(spanMaxS, w.end_t_rel_s);
       if (e <= s) continue;
       const left = ((s - spanMinS) / spanLen) * 100;
-      const width = Math.max(1.0, ((e - s) / spanLen) * 100);
+      const width = Math.max(1.2, ((e - s) / spanLen) * 100);
       const arrow = w.kind === 'rise' ? '↗' : w.kind === 'set' ? '↘' : '→';
       const label = `${arrow} ${formatPragueClock(dayStartUtcMs + w.start_t_rel_s * 1000)}–${formatPragueClock(dayStartUtcMs + w.end_t_rel_s * 1000)}`;
       out.push({ left, width, kind: w.kind, label });
@@ -96,11 +159,16 @@
   });
 
   const windowPills = $derived(
-    horizonWindows.map((w) => {
+    horizonWindows.map((w, idx) => {
       const arrow = w.kind === 'rise' ? '↗' : w.kind === 'set' ? '↘' : '→';
+      const snapInside =
+        snappedTRelS !== null &&
+        snappedTRelS >= w.start_t_rel_s - WINDOW_PAD_S &&
+        snappedTRelS <= w.end_t_rel_s + WINDOW_PAD_S;
       return {
+        idx,
         kind: w.kind,
-        peak: Math.round(w.peak_t_rel_s / 30) * 30,
+        jumpT: snapInside ? snappedTRelS! : Math.round(w.peak_t_rel_s / 30) * 30,
         label: `${arrow} ${formatPragueClock(dayStartUtcMs + w.start_t_rel_s * 1000)}–${formatPragueClock(dayStartUtcMs + w.end_t_rel_s * 1000)}`,
       };
     })
@@ -122,6 +190,89 @@
     }
     return ticks;
   });
+
+  // Mini 24h altitude sparkline geometry.
+  const sparkZeroY = sparkAltToY(0);
+  const sparkCurve = $derived.by(() => {
+    if (dayAltProfile.length < 2) return null;
+    const pts = dayAltProfile.map((p) => {
+      const x = (p.tRelS / Math.max(1, dayDurationS)) * SPARK_W;
+      const y = sparkAltToY(p.altDeg);
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    });
+    const line = `M${pts.join(' L')}`;
+    const firstX = ((dayAltProfile[0].tRelS / Math.max(1, dayDurationS)) * SPARK_W).toFixed(1);
+    const lastX = (
+      (dayAltProfile[dayAltProfile.length - 1].tRelS / Math.max(1, dayDurationS)) *
+      SPARK_W
+    ).toFixed(1);
+    const area = `${line} L${lastX},${sparkZeroY.toFixed(1)} L${firstX},${sparkZeroY.toFixed(1)} Z`;
+    return { line, area };
+  });
+
+  const sparkBands = $derived(
+    horizonWindows.map((w) => {
+      const leftPct = (clamp(w.start_t_rel_s, 0, dayDurationS) / Math.max(1, dayDurationS)) * 100;
+      const rightPct = (clamp(w.end_t_rel_s, 0, dayDurationS) / Math.max(1, dayDurationS)) * 100;
+      return {
+        kind: w.kind,
+        leftPct,
+        widthPct: Math.max(1.0, rightPct - leftPct),
+      };
+    })
+  );
+
+  const sparkViewport = $derived(
+    zoomed
+      ? {
+          leftPct: (spanMinS / Math.max(1, dayDurationS)) * 100,
+          widthPct: Math.max(2.0, (spanLen / Math.max(1, dayDurationS)) * 100),
+        }
+      : null
+  );
+
+  const sparkPlayheadPct = $derived(
+    (clamp(timeRelS, 0, dayDurationS) / Math.max(1, dayDurationS)) * 100
+  );
+  const sparkSnapPct = $derived(
+    snappedTRelS !== null
+      ? (clamp(snappedTRelS, 0, dayDurationS) / Math.max(1, dayDurationS)) * 100
+      : null
+  );
+
+  function handleWindowPillClick(jumpT: number): void {
+    ontimechange(jumpT);
+    if (!zoomed) ontogglezoom();
+  }
+
+  function handleNudge(deltaS: number): void {
+    const next = clamp(Math.round(timeRelS + deltaS), 0, dayDurationS);
+    ontimechange(next);
+  }
+
+  function handleSparklineJump(ev: MouseEvent): void {
+    const el = ev.currentTarget as HTMLElement | null;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const frac = clamp((ev.clientX - rect.left) / Math.max(1, rect.width), 0, 1);
+    const tClick = Math.round((frac * dayDurationS) / 30) * 30;
+    const nearWindow = horizonWindows.some(
+      (w) => tClick >= w.start_t_rel_s - 1200 && tClick <= w.end_t_rel_s + 1200
+    );
+    ontimechange(tClick);
+    if (nearWindow && !zoomed) ontogglezoom();
+    else if (!nearWindow && zoomed) ontogglezoom();
+  }
+
+  function handleSparklineKeydown(ev: KeyboardEvent): void {
+    if (ev.key === 'ArrowLeft') {
+      ev.preventDefault();
+      handleNudge(-nudgeStepS);
+    } else if (ev.key === 'ArrowRight') {
+      ev.preventDefault();
+      handleNudge(nudgeStepS);
+    }
+  }
 </script>
 
 <div
@@ -131,18 +282,40 @@
   bind:this={rootEl}
 >
   <div class="scrubber-top">
-    <div class="time-readout">
-      <span class="mono local-main" data-testid="scrubber-local">{formatPragueTime(currentMs)}</span>
-      <span class="mono utc" data-testid="scrubber-utc">{formatUtc(currentMs)}</span>
+    <div class="time-group">
+      <div class="time-readout">
+        <span class="mono local-main" data-testid="scrubber-local">{formatPragueTime(currentMs)}</span>
+        <span class="mono utc" data-testid="scrubber-utc">{formatUtc(currentMs)}</span>
+      </div>
+      <div class="nudge-group mono">
+        <button
+          type="button"
+          class="nudge-btn"
+          data-testid="nudge-back"
+          onclick={() => handleNudge(-nudgeStepS)}
+          title={`Step backward ${nudgeStepS} seconds`}
+        >
+          −{nudgeStepS}s
+        </button>
+        <button
+          type="button"
+          class="nudge-btn"
+          data-testid="nudge-fwd"
+          onclick={() => handleNudge(nudgeStepS)}
+          title={`Step forward ${nudgeStepS} seconds`}
+        >
+          +{nudgeStepS}s
+        </button>
+      </div>
     </div>
 
     <div class="horizon-pills" data-testid="horizon-window-pills">
-      {#each windowPills as wp, idx (idx)}
+      {#each windowPills as wp (wp.idx)}
         <button
           type="button"
-          class={['win-pill mono', wp.kind]}
-          onclick={() => ontimechange(wp.peak)}
-          title={`Jump to Moon ${wp.kind} horizon window`}
+          class={['win-pill mono', wp.kind, zoomed && activeWindowIdx === wp.idx && 'active']}
+          onclick={() => handleWindowPillClick(wp.jumpT)}
+          title={`Focus main slider on Moon ${wp.kind} horizon window`}
         >
           {wp.label}
         </button>
@@ -157,11 +330,14 @@
       {/if}
       <button
         type="button"
-        class={['mode-btn', zoomed && 'active']}
+        class={['mode-btn', !zoomed && 'active']}
+        data-testid="timeline-mode-btn"
         onclick={ontogglezoom}
-        title="Toggle between full 24h day view and zoomed ±90 min alignment window"
+        title={zoomed
+          ? 'Switch main slider to full 24h day view'
+          : 'Focus main slider on active rise/set event window'}
       >
-        {zoomed ? '24h View' : 'Zoom ±90m'}
+        {zoomed ? '24h View' : 'Event View'}
       </button>
       {#if snappedTRelS !== null}
         <button
@@ -176,8 +352,8 @@
     </div>
   </div>
 
+  <!-- Focused high-precision slider track -->
   <div class="track-wrap">
-    <!-- Pre-calculated "close to horizon" glow bands -->
     <div class="track-bands" aria-hidden="true">
       {#each visibleBands as b, idx (idx)}
         <div
@@ -197,8 +373,8 @@
       type="range"
       min={spanMinS}
       max={spanMaxS}
-      step={zoomed ? 30 : 60}
-      value={Math.max(spanMinS, Math.min(spanMaxS, timeRelS))}
+      step={sliderStep}
+      value={clamp(timeRelS, spanMinS, spanMaxS)}
       oninput={(e) => ontimechange(parseFloat((e.currentTarget as HTMLInputElement).value))}
       aria-label="Scrub event time"
     />
@@ -208,6 +384,92 @@
     {#each hourTicks as t, i (i)}
       <span>{formatPragueClock(dayStartUtcMs + t * 1000)}</span>
     {/each}
+  </div>
+
+  <!-- Interactive mini 24h Moon altitude sparkline for full-day context & jump -->
+  <div
+    class="sparkline-wrap"
+    data-testid="day-sparkline"
+    role="slider"
+    tabindex="0"
+    aria-label="24-hour Moon altitude overview"
+    aria-valuemin={0}
+    aria-valuemax={dayDurationS}
+    aria-valuenow={Math.round(timeRelS)}
+    onclick={handleSparklineJump}
+    onkeydown={handleSparklineKeydown}
+    title="Click or tap anywhere on the 24h Moon arc to jump"
+  >
+    {#each sparkBands as b, idx (idx)}
+      <div
+        class={['spark-band', b.kind]}
+        style={`left:${b.leftPct.toFixed(2)}%;width:${b.widthPct.toFixed(2)}%`}
+        aria-hidden="true"
+      ></div>
+    {/each}
+
+    {#if sparkViewport}
+      <div
+        class="spark-viewport"
+        style={`left:${sparkViewport.leftPct.toFixed(2)}%;width:${sparkViewport.widthPct.toFixed(2)}%`}
+        aria-hidden="true"
+      ></div>
+    {/if}
+
+    <svg
+      class="spark-svg"
+      viewBox={`0 0 ${SPARK_W} ${SPARK_H}`}
+      preserveAspectRatio="none"
+      aria-hidden="true"
+    >
+      <defs>
+        <clipPath id="lunaria-spark-above">
+          <rect x="0" y="0" width={SPARK_W} height={sparkZeroY} />
+        </clipPath>
+        <clipPath id="lunaria-spark-below">
+          <rect x="0" y={sparkZeroY} width={SPARK_W} height={SPARK_H - sparkZeroY} />
+        </clipPath>
+      </defs>
+      <line
+        x1="0"
+        y1={sparkZeroY}
+        x2={SPARK_W}
+        y2={sparkZeroY}
+        stroke="rgba(148,163,184,0.34)"
+        stroke-width="0.9"
+        stroke-dasharray="4 4"
+      />
+      {#if sparkCurve}
+        <path d={sparkCurve.area} fill="rgba(186,230,253,0.18)" clip-path="url(#lunaria-spark-above)" />
+        <path d={sparkCurve.area} fill="rgba(51,65,85,0.22)" clip-path="url(#lunaria-spark-below)" />
+        <path
+          d={sparkCurve.line}
+          fill="none"
+          stroke="rgba(226,232,240,0.72)"
+          stroke-width="1.4"
+          vector-effect="non-scaling-stroke"
+        />
+      {/if}
+    </svg>
+
+    {#if sparkSnapPct !== null}
+      <div
+        class="spark-snap"
+        style={`left:${sparkSnapPct.toFixed(2)}%`}
+        aria-hidden="true"
+      ></div>
+    {/if}
+    <div
+      class="spark-playhead"
+      style={`left:${sparkPlayheadPct.toFixed(2)}%`}
+      aria-hidden="true"
+    ></div>
+
+    <div class="spark-hours mono" aria-hidden="true">
+      <span>00:00</span>
+      <span>12:00</span>
+      <span>24:00</span>
+    </div>
   </div>
 </div>
 
@@ -225,7 +487,7 @@
     box-shadow: 0 14px 32px rgba(0, 0, 0, 0.58);
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 5px;
     z-index: 11;
   }
 
@@ -233,9 +495,15 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
+    gap: 8px 10px;
     flex-wrap: wrap;
     font-size: 11px;
+  }
+
+  .time-group {
+    display: flex;
+    align-items: center;
+    gap: 8px;
   }
 
   .time-readout {
@@ -248,11 +516,36 @@
     font-size: 12.5px;
     font-weight: 700;
     color: var(--accent-moonlight);
+    white-space: nowrap;
   }
 
   .utc {
     font-size: 10.5px;
     color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  .nudge-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+
+  .nudge-btn {
+    border: 1px solid var(--border-subtle);
+    background: rgba(15, 23, 42, 0.85);
+    color: var(--text-secondary);
+    border-radius: 5px;
+    padding: 2px 5px;
+    font-size: 10px;
+    cursor: pointer;
+    line-height: 1.2;
+  }
+
+  .nudge-btn:hover {
+    color: var(--text-lunar);
+    border-color: var(--border-lunar);
+    background: rgba(56, 189, 248, 0.14);
   }
 
   .horizon-pills {
@@ -266,21 +559,38 @@
     padding: 2px 7px;
     border-radius: 999px;
     font-size: 10px;
-    border: 1px solid rgba(56, 189, 248, 0.42);
-    background: rgba(56, 189, 248, 0.14);
-    color: var(--text-lunar);
+    border: 1px solid rgba(56, 189, 248, 0.36);
+    background: rgba(56, 189, 248, 0.08);
+    color: var(--text-secondary);
     cursor: pointer;
   }
 
   .win-pill.rise {
-    border-color: rgba(254, 243, 199, 0.48);
-    background: rgba(254, 243, 199, 0.14);
-    color: var(--accent-moonlight);
+    border-color: rgba(254, 243, 199, 0.38);
+    background: rgba(254, 243, 199, 0.08);
+    color: rgba(254, 243, 199, 0.82);
   }
 
   .win-pill.set {
-    border-color: rgba(56, 189, 248, 0.48);
-    background: rgba(56, 189, 248, 0.15);
+    border-color: rgba(56, 189, 248, 0.38);
+    background: rgba(56, 189, 248, 0.09);
+    color: rgba(186, 230, 253, 0.85);
+  }
+
+  .win-pill.active {
+    filter: brightness(1.18);
+    box-shadow: 0 0 0 1px currentColor;
+  }
+
+  .win-pill.rise.active {
+    background: rgba(254, 243, 199, 0.22);
+    border-color: rgba(254, 243, 199, 0.82);
+    color: var(--accent-moonlight);
+  }
+
+  .win-pill.set.active {
+    background: rgba(56, 189, 248, 0.22);
+    border-color: rgba(56, 189, 248, 0.85);
     color: var(--text-lunar);
   }
 
@@ -365,17 +675,17 @@
   }
 
   .horizon-band.rise {
-    background: linear-gradient(90deg, rgba(254, 243, 199, 0.3), rgba(254, 243, 199, 0.65), rgba(254, 243, 199, 0.25));
-    box-shadow: 0 0 8px rgba(254, 243, 199, 0.55);
+    background: linear-gradient(90deg, rgba(254, 243, 199, 0.25), rgba(254, 243, 199, 0.62), rgba(254, 243, 199, 0.22));
+    box-shadow: 0 0 8px rgba(254, 243, 199, 0.45);
   }
 
   .horizon-band.set {
-    background: linear-gradient(90deg, rgba(56, 189, 248, 0.28), rgba(56, 189, 248, 0.68), rgba(56, 189, 248, 0.28));
-    box-shadow: 0 0 8px rgba(56, 189, 248, 0.55);
+    background: linear-gradient(90deg, rgba(56, 189, 248, 0.24), rgba(56, 189, 248, 0.62), rgba(56, 189, 248, 0.22));
+    box-shadow: 0 0 8px rgba(56, 189, 248, 0.45);
   }
 
   .horizon-band.graze {
-    background: rgba(186, 230, 253, 0.45);
+    background: rgba(186, 230, 253, 0.42);
   }
 
   .snap-marker {
@@ -436,7 +746,102 @@
     display: flex;
     justify-content: space-between;
     font-size: 9.5px;
+    line-height: 1;
     color: var(--text-secondary);
+  }
+
+  /* Interactive mini 24h altitude sparkline */
+  .sparkline-wrap {
+    position: relative;
+    height: 22px;
+    border-radius: 6px;
+    background: rgba(7, 12, 24, 0.86);
+    border: 1px solid rgba(148, 163, 184, 0.16);
+    overflow: hidden;
+    cursor: pointer;
+    user-select: none;
+    margin-top: 1px;
+  }
+
+  .sparkline-wrap:focus-visible {
+    outline: 1.5px solid var(--accent-cyan);
+    outline-offset: 1px;
+  }
+
+  .spark-svg {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    pointer-events: none;
+  }
+
+  .spark-band {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    pointer-events: none;
+  }
+
+  .spark-band.rise {
+    background: rgba(254, 243, 199, 0.24);
+  }
+
+  .spark-band.set {
+    background: rgba(56, 189, 248, 0.24);
+  }
+
+  .spark-band.graze {
+    background: rgba(186, 230, 253, 0.2);
+  }
+
+  .spark-viewport {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    border: 1px solid rgba(186, 230, 253, 0.65);
+    background: rgba(56, 189, 248, 0.08);
+    border-radius: 3px;
+    pointer-events: none;
+    z-index: 2;
+  }
+
+  .spark-snap {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 1.5px;
+    background: rgba(254, 243, 199, 0.85);
+    pointer-events: none;
+    z-index: 3;
+  }
+
+  .spark-playhead {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 2px;
+    margin-left: -1px;
+    background: var(--accent-moonlight);
+    box-shadow: 0 0 6px var(--accent-moonlight);
+    pointer-events: none;
+    z-index: 4;
+  }
+
+  .spark-hours {
+    position: absolute;
+    left: 5px;
+    right: 5px;
+    bottom: 1px;
+    display: flex;
+    justify-content: space-between;
+    font-size: 8px;
+    line-height: 1;
+    color: rgba(203, 213, 225, 0.72);
+    text-shadow: 0 1px 2px #050811, 0 0 4px #050811;
+    pointer-events: none;
+    z-index: 2;
   }
 
   @media (max-width: 820px) {
@@ -444,23 +849,34 @@
       left: calc(8px + var(--safe-left));
       right: calc(8px + var(--safe-right));
       bottom: calc(8px + var(--safe-bottom));
-      padding: 7px 10px 6px;
-      gap: 5px;
+      padding: 6px 10px 6px;
+      gap: 4px;
     }
 
     .scrubber-top {
-      gap: 5px 6px;
+      gap: 4px 6px;
       font-size: 10.5px;
     }
 
+    .time-group {
+      gap: 5px;
+    }
+
     .time-readout {
-      gap: 6px;
+      gap: 4px;
       min-width: 0;
     }
 
     .local-main {
       font-size: 12px;
-      white-space: nowrap;
+    }
+
+    .nudge-btn {
+      padding: 2px 6px;
+      min-height: 24px;
+      font-size: 9.5px;
+      display: inline-flex;
+      align-items: center;
     }
 
     .horizon-pills {
@@ -468,9 +884,9 @@
     }
 
     .win-pill {
-      padding: 3px 7px;
-      min-height: 26px;
-      font-size: 10px;
+      padding: 2px 6px;
+      min-height: 24px;
+      font-size: 9.5px;
       display: inline-flex;
       align-items: center;
     }
@@ -478,13 +894,13 @@
     .body-readout {
       width: 100%;
       justify-content: space-between;
-      gap: 5px;
+      gap: 4px;
       flex-wrap: wrap;
     }
 
     .pill {
-      padding: 3px 7px;
-      min-height: 26px;
+      padding: 2px 7px;
+      min-height: 24px;
       display: inline-flex;
       align-items: center;
       font-size: 10px;
@@ -492,24 +908,24 @@
 
     .mode-btn,
     .snap-btn {
-      padding: 3px 8px;
-      min-height: 26px;
-      font-size: 10.5px;
+      padding: 2px 7px;
+      min-height: 24px;
+      font-size: 10px;
       display: inline-flex;
       align-items: center;
     }
 
     .track-wrap {
-      height: 28px;
+      height: 26px;
     }
 
     .track-bands {
-      top: 8px;
-      bottom: 8px;
+      top: 7px;
+      bottom: 7px;
     }
 
     #time-slider {
-      height: 28px;
+      height: 26px;
     }
 
     #time-slider::-webkit-slider-runnable-track {
@@ -530,6 +946,10 @@
       width: 20px;
       height: 20px;
       box-sizing: border-box;
+    }
+
+    .sparkline-wrap {
+      height: 19px;
     }
   }
 

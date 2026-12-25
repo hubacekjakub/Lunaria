@@ -87,7 +87,7 @@
   let activeTrack = $state<TrackSample[]>([]);
   let dayEphemeris = $state<DayEphemerisSummary | null>(null);
   let timeRelS = $state(0);
-  let timelineZoomed = $state(false);
+  let timelineZoomed = $state(true);
   let snappedTRelS = $state<number | null>(null);
   let windowMinS = $state(0);
   let windowMaxS = $state(86400);
@@ -155,6 +155,23 @@
   });
   const dayStartUtcMs = $derived(dayBounds.startUtcMs);
   const dayDurationS = $derived(dayBounds.durationS);
+
+  const dayAltProfile = $derived.by(() => {
+    if (status !== 'ready' || !activeTargetGeo || !targetEnu) return [];
+    const samples: Array<{ tRelS: number; altDeg: number }> = [];
+    const steps = 48;
+    for (let i = 0; i <= steps; i++) {
+      const tRelS = Math.round((dayDurationS * i) / steps);
+      const s = engine.bodyStateAt(
+        dayStartUtcMs + tRelS * 1000,
+        activeTargetGeo.lat_deg,
+        activeTargetGeo.lon_deg,
+        targetEnu.gz
+      );
+      samples.push({ tRelS, altDeg: (s.alt_refracted_rad * 180) / Math.PI });
+    }
+    return samples;
+  });
 
   const hFovDeg = $derived((2 * Math.atan(36 / (2 * focalMm)) * 180) / Math.PI);
 
@@ -694,6 +711,8 @@
       {windowMaxS}
       zoomed={timelineZoomed}
       horizonWindows={dayEphemeris?.horizon_windows ?? []}
+      {dayAltProfile}
+      {focalMm}
       {snappedTRelS}
       {bodyState}
       ontimechange={(t) => {
@@ -703,6 +722,10 @@
       onsnap={() => {
         if (snappedTRelS !== null) {
           timeRelS = snappedTRelS;
+          const wins = dayEphemeris?.horizon_windows ?? [];
+          if (wins.some((w) => snappedTRelS! >= w.start_t_rel_s - 900 && snappedTRelS! <= w.end_t_rel_s + 900)) {
+            timelineZoomed = true;
+          }
           updateBodyState();
         }
       }}
