@@ -160,6 +160,20 @@ const EXPECTED_PACKS: &[ExpectedPack] = &[
         ],
         min_water_cells: 50,
     },
+    ExpectedPack {
+        slug: "buchlov",
+        landmarks: &[
+            ExpectedLandmark { id: "buchlov", min_ground_m: 495.0, max_ground_m: 545.0 },
+        ],
+        min_water_cells: 50,
+    },
+    ExpectedPack {
+        slug: "sovinec",
+        landmarks: &[
+            ExpectedLandmark { id: "sovinec", min_ground_m: 475.0, max_ground_m: 525.0 },
+        ],
+        min_water_cells: 50,
+    },
 ];
 
 #[test]

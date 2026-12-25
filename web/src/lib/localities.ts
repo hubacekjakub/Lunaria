@@ -25,6 +25,8 @@ export const LOCALITIES: readonly LocalityEntry[] = [
   { slug: 'krumlov', label: 'Český Krumlov', shortName: 'Český Krumlov' },
   { slug: 'pernstyn', label: 'Hrad Pernštejn', shortName: 'Pernštejn' },
   { slug: 'bouzov', label: 'Hrad Bouzov', shortName: 'Bouzov' },
+  { slug: 'buchlov', label: 'Hrad Buchlov (Chřiby)', shortName: 'Buchlov' },
+  { slug: 'sovinec', label: 'Hrad Sovinec (Jeseníky)', shortName: 'Sovinec' },
 ];
 
 export const VALID_SLUGS: ReadonlySet<string> = new Set(LOCALITIES.map((l) => l.slug));

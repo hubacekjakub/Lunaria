@@ -42,7 +42,7 @@ async fn health_localities_range_pack_horizon_and_inverse_endpoints() {
     assert_eq!(resp.status(), StatusCode::OK);
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(json["localities"].as_array().unwrap().len(), 20);
+    assert_eq!(json["localities"].as_array().unwrap().len(), 22);
 
     // 3. /packs/palava Range request -> 206 Partial Content starting with LUNARIA\0
     let palava_path = PathBuf::from("../../web/public/packs/palava.v1.lpk");

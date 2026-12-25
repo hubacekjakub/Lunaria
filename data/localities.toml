@@ -714,3 +714,69 @@ primitives = [
   { kind = "cylinder", e_m = -12.0, n_m = 10.0, base_z_offset_m = 0.0, width_m = 10.0, depth_m = 10.0, height_m = 40.0, yaw_deg = 0.0 },
   { kind = "cone", e_m = -12.0, n_m = 10.0, base_z_offset_m = 40.0, width_m = 10.5, depth_m = 10.5, height_m = 18.0, yaw_deg = 0.0 },
 ]
+
+[[localities]]
+slug = "buchlov"
+name = "Hrad Buchlov (Chřiby)"
+region = "Zlín"
+phase = 6
+origin_lat_deg = 49.1075
+origin_lon_deg = 17.3108
+origin_elev_m = 510.0
+geoid_undulation_m = 44.3
+inner_size_m = 12000.0
+inner_cell_m = 10.0
+outer_radius_m = 40000.0
+outer_cell_m = 100.0
+max_canopy_cap_m = 120.0
+description = "Monumental royal Gothic castle crowning a forested hill of the Chřiby range with a commanding 35 m central watchtower."
+
+[[localities.landmarks]]
+id = "buchlov"
+name = "Hrad Buchlov"
+category = "castle"
+lat_deg = 49.1075
+lon_deg = 17.3108
+base_elev_m = 508.0
+top_elev_m = 543.0
+default_min_dist_m = 900.0
+default_max_dist_m = 5200.0
+primitives = [
+  { kind = "wall", e_m = 0.0, n_m = 0.0, base_z_offset_m = 0.0, width_m = 78.0, depth_m = 40.0, height_m = 16.0, yaw_deg = 32.0 },
+  { kind = "box", e_m = -10.0, n_m = 6.0, base_z_offset_m = 0.0, width_m = 32.0, depth_m = 22.0, height_m = 22.0, yaw_deg = 32.0 },
+  { kind = "box", e_m = 4.0, n_m = 2.0, base_z_offset_m = 0.0, width_m = 11.0, depth_m = 11.0, height_m = 28.0, yaw_deg = 32.0 },
+  { kind = "cone", e_m = 4.0, n_m = 2.0, base_z_offset_m = 28.0, width_m = 12.0, depth_m = 12.0, height_m = 7.0, yaw_deg = 0.0 },
+]
+
+[[localities]]
+slug = "sovinec"
+name = "Hrad Sovinec (Jeseníky)"
+region = "Moravian-Silesian"
+phase = 6
+origin_lat_deg = 49.8374
+origin_lon_deg = 17.2460
+origin_elev_m = 490.0
+geoid_undulation_m = 44.3
+inner_size_m = 12000.0
+inner_cell_m = 10.0
+outer_radius_m = 40000.0
+outer_cell_m = 100.0
+max_canopy_cap_m = 120.0
+description = "Sprawling fortified castle above the Nízký Jeseník valleys combining massive Baroque bastions and a tall cylindrical watchtower."
+
+[[localities.landmarks]]
+id = "sovinec"
+name = "Hrad Sovinec"
+category = "castle"
+lat_deg = 49.8374
+lon_deg = 17.2460
+base_elev_m = 486.0
+top_elev_m = 520.0
+default_min_dist_m = 700.0
+default_max_dist_m = 4800.0
+primitives = [
+  { kind = "wall", e_m = 0.0, n_m = 0.0, base_z_offset_m = 0.0, width_m = 92.0, depth_m = 52.0, height_m = 15.0, yaw_deg = -18.0 },
+  { kind = "box", e_m = 8.0, n_m = 6.0, base_z_offset_m = 0.0, width_m = 36.0, depth_m = 22.0, height_m = 20.0, yaw_deg = -18.0 },
+  { kind = "cylinder", e_m = -12.0, n_m = 4.0, base_z_offset_m = 0.0, width_m = 10.0, depth_m = 10.0, height_m = 26.0, yaw_deg = 0.0 },
+  { kind = "cone", e_m = -12.0, n_m = 4.0, base_z_offset_m = 26.0, width_m = 11.0, depth_m = 11.0, height_m = 8.0, yaw_deg = 0.0 },
+]

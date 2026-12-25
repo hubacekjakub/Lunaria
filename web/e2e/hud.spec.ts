@@ -256,7 +256,7 @@ test.describe('Lunaria Phase 5 — Real Dates, Calendar, Horizon Timeline & Dual
     await page.locator('#locality-select').selectOption('trosky');
     await waitReady(page);
 
-    await expect(page.locator('#locality-select option')).toHaveCount(20);
+    await expect(page.locator('#locality-select option')).toHaveCount(22);
     await expect(page.locator('.stage-status')).toContainText('Hrad Trosky');
     await expect(page.locator('.pip-telemetry .lm')).toContainText('Hrad Trosky');
     await expect(page.getByTestId('ranked-spots').locator('button').first()).toBeVisible();

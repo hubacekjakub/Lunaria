@@ -165,7 +165,7 @@ mod tests {
             vec![
                 "palava", "prague", "trosky", "landstejn", "jested", "karlstejn", "bezdez", "brno",
                 "snezka", "praded", "lysahora", "radhost", "rip", "hazmburk", "milesovka",
-                "kuneticka", "hluboka", "krumlov", "pernstyn", "bouzov"
+                "kuneticka", "hluboka", "krumlov", "pernstyn", "bouzov", "buchlov", "sovinec"
             ]
         );
         for loc in &catalog.localities {

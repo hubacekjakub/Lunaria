@@ -9,8 +9,8 @@ Instant open/hide (`< 16 ms`) left calendar drawer with real `Europe/Prague` dat
 
 ![Lunaria Lunar Calendar, 24h horizon timeline, and 3D viewfinder scrubbing](docs/assets/lunaria-calendar-timeline.gif)
 
-### 2. 20 Czech Localities, KČT Trails, Ortofoto & Dual-Pin UX
-Toggleable KČT tourist trail overlay, `Stand Here` / `Shoot This` dual-pin placement with magnetic snapping, `70–600 mm` telephoto lens presets, and instant switching between `ZTM Topo` and `Ortofoto` across 20 committed Czech localities.
+### 2. 22 Czech Localities, KČT Trails, Ortofoto & Dual-Pin UX
+Toggleable KČT tourist trail overlay, `Stand Here` / `Shoot This` dual-pin placement with magnetic snapping, `70–600 mm` telephoto lens presets, and instant switching between `ZTM Topo` and `Ortofoto` across 22 committed Czech localities.
 
 ![Lunaria 8 localities, KČT trails, Ortofoto base map, and telephoto zoom](docs/assets/lunaria-localities-trails.gif)
 
@@ -110,7 +110,9 @@ flowchart LR
 | `krumlov.v1.lpk` | **`1.67 MiB`** | South Bohemia (`Český Krumlov Tower`) |
 | `pernstyn.v1.lpk` | **`1.93 MiB`** | Vysočina (`Hrad Pernštejn`) |
 | `bouzov.v1.lpk` | **`1.74 MiB`** | Olomouc (`Hrad Bouzov`) |
-| **Total (20 localities, 24 landmarks)** | **`33.74 MiB`** | Includes 33.6 MB raw precalculated viewsheds compressed **53.9×** to `622.9 KB` |
+| `buchlov.v1.lpk` | **`1.78 MiB`** | Zlín / Chřiby (`Hrad Buchlov`) |
+| `sovinec.v1.lpk` | **`1.71 MiB`** | Moravian-Silesian (`Hrad Sovinec`) |
+| **Total (22 localities, 26 landmarks)** | **`37.23 MiB`** | Zstd-22 compressed (`k12`/`k13` Lorenzo + `k14` MED + `k15` precalc viewsheds) |
 
 ### 5. Frontend Bundle Code Splitting (`vite build`)
 - App code chunk (`index.js`): **`192.66 kB`** (`61.30 kB` gzip)
@@ -132,7 +134,7 @@ npm install
 npm run build:wasm
 npm run dev
 ```
-Open `http://localhost:5173`. All 20 `.lpk` locality packs and KČT trail GeoJSONs are committed under `web/public/`.
+Open `http://localhost:5173`. All 22 `.lpk` locality packs and KČT trail GeoJSONs are committed under `web/public/`.
 
 ### Single-Container Docker (Frontend + Optional `planner-api`)
 ```bash
