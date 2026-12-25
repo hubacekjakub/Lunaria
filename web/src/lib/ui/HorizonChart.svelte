@@ -122,6 +122,8 @@
     display: flex;
     flex-direction: column;
     gap: 5px;
+    flex-shrink: 0;
+    overflow: hidden;
   }
 
   .label-row {

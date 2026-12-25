@@ -980,4 +980,46 @@
     border-radius: 999px;
     display: inline-block;
   }
+
+  @media (max-width: 820px) {
+    .calendar-pill {
+      top: calc(48px + var(--safe-top));
+      left: calc(10px + var(--safe-left));
+      padding: 5px 9px;
+      font-size: 11.5px;
+      min-height: 32px;
+    }
+
+    .calendar-drawer {
+      left: calc(8px + var(--safe-left));
+      right: calc(8px + var(--safe-right));
+      width: auto;
+      top: calc(50px + var(--safe-top));
+      max-height: calc(100dvh - 70px - var(--safe-top) - var(--safe-bottom));
+      z-index: 25;
+      -webkit-overflow-scrolling: touch;
+    }
+
+    .day-cell {
+      height: 44px;
+    }
+
+    .q-btn {
+      padding: 6px 8px;
+      min-height: 34px;
+      font-size: 11.5px;
+    }
+
+    .icon-btn {
+      padding: 4px 11px;
+      min-height: 34px;
+      min-width: 34px;
+    }
+
+    .ghost-btn {
+      padding: 5px 10px;
+      min-height: 32px;
+      font-size: 11.5px;
+    }
+  }
 </style>

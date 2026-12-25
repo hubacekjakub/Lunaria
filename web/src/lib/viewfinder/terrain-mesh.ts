@@ -9,7 +9,18 @@ import {
   type UniformNode,
   type Vector2,
 } from 'three/webgpu';
-import { attribute, float, positionLocal, smoothstep, sqrt, vec3 } from 'three/tsl';
+import {
+  abs,
+  attribute,
+  float,
+  fract,
+  mix,
+  positionGeometry,
+  positionLocal,
+  smoothstep,
+  sqrt,
+  vec3,
+} from 'three/tsl';
 import { WALK_MASK, type HorizonProfile, type LandmarkConfig, type TargetPatchData, type ViewfinderTerrainData } from '../compute/types';
 
 export const EARTH_RADIUS_M = 6_371_000.0;
@@ -31,9 +42,9 @@ export function applyCurvaturePositionNode(
   const d2 = dx.mul(dx).add(dz.mul(dz));
   const drop = d2.mul(-CURVATURE_COEFF);
   if (withCanopyFade) {
-    // Keep camera clear of steep 40 m foreground slopes (20–120 m) and coarse canopy (250–450 m).
+    // Keep camera clear of steep 40 m foreground slopes (15–95 m) and coarse canopy (250–450 m).
     const dist = sqrt(d2.add(1.0));
-    const nearClear = float(1.0).sub(smoothstep(20.0, 120.0, dist)).mul(-6.0);
+    const nearClear = float(1.0).sub(smoothstep(15.0, 95.0, dist)).mul(-14.0);
     const canopyFade = smoothstep(250.0, 450.0, dist);
     const canopyH = attribute('canopy', 'float');
     mat.positionNode = positionLocal.add(
@@ -42,6 +53,40 @@ export function applyCurvaturePositionNode(
   } else {
     mat.positionNode = positionLocal.add(vec3(0, drop, 0));
   }
+}
+
+/**
+ * Add subtle moonlight-toned topographic elevation contours (50 m minor / 200 m major)
+ * via TSL `emissiveNode` so steep mountain walls remain legible even when filling the frame.
+ * Uses unmodified `positionGeometry.y` so lines stay locked to true elevation regardless of curvature drop.
+ */
+function applyContourEmissive(
+  mat: MeshStandardNodeMaterial,
+  camXZ: CamXZUniform,
+  intensity = 1.0
+): void {
+  const dx = positionGeometry.x.sub(camXZ.x);
+  const dz = positionGeometry.z.sub(camXZ.y);
+  const dist = sqrt(dx.mul(dx).add(dz.mul(dz)).add(1.0));
+  const elev = positionGeometry.y;
+
+  const dMinor = abs(fract(elev.div(50.0)).sub(0.5));
+  const dMajor = abs(fract(elev.div(200.0)).sub(0.5));
+  const minorFade = float(1.0).sub(smoothstep(9000.0, 24000.0, dist));
+  const minorLine = smoothstep(0.46, 0.498, dMinor).mul(minorFade);
+  const majorLine = smoothstep(0.478, 0.499, dMajor);
+
+  const minorCol = vec3(0.05, 0.105, 0.165);
+  const majorCol = vec3(0.105, 0.205, 0.30);
+  const contours = mix(minorCol.mul(minorLine), majorCol, majorLine);
+  mat.emissiveNode = contours.mul(float(intensity));
+}
+
+function setMaterialXRay(mat: MeshStandardNodeMaterial, enabled: boolean): void {
+  mat.transparent = enabled;
+  mat.opacity = enabled ? 0.34 : 1.0;
+  mat.depthWrite = !enabled;
+  mat.needsUpdate = true;
 }
 
 function buildGridGeometry(
@@ -125,6 +170,7 @@ function buildGridGeometry(
 export interface TerrainMeshBundle {
   innerMesh: Mesh;
   outerMesh: Mesh | null;
+  setXRay: (enabled: boolean) => void;
   dispose: () => void;
 }
 
@@ -204,11 +250,13 @@ export function buildTerrainMeshes(
     side: DoubleSide,
   });
   applyCurvaturePositionNode(innerMat, camXZ, true);
+  applyContourEmissive(innerMat, camXZ, 1.0);
   const innerMesh = new Mesh(innerGeo, innerMat);
   innerMesh.receiveShadow = true;
   innerMesh.frustumCulled = false;
 
   let outerMesh: Mesh | null = null;
+  let outerMat: MeshStandardNodeMaterial | null = null;
   if (terrain.hasOuter && terrain.outerDem && terrain.outerW > 1 && terrain.outerH > 1) {
     const outerDem = terrain.outerDem;
     const ow = terrain.outerW;
@@ -251,20 +299,30 @@ export function buildTerrainMeshes(
       }
     );
 
-    const outerMat = new MeshStandardNodeMaterial({
+    outerMat = new MeshStandardNodeMaterial({
       color: 0x16243a,
       roughness: 0.98,
       metalness: 0.0,
       side: DoubleSide,
     });
     applyCurvaturePositionNode(outerMat, camXZ);
+    applyContourEmissive(outerMat, camXZ, 0.72);
     outerMesh = new Mesh(outerGeo, outerMat);
     outerMesh.frustumCulled = false;
   }
 
+  let xrayEnabled = false;
+  const setXRay = (enabled: boolean) => {
+    if (enabled === xrayEnabled) return;
+    xrayEnabled = enabled;
+    setMaterialXRay(innerMat, enabled);
+    if (outerMat) setMaterialXRay(outerMat, enabled);
+  };
+
   return {
     innerMesh,
     outerMesh,
+    setXRay,
     dispose() {
       innerGeo.dispose();
       innerMat.dispose();
@@ -283,7 +341,7 @@ export function buildTargetPatchMesh(
   patch: TargetPatchData,
   camXZ: CamXZUniform,
   _landmark: LandmarkConfig
-): { mesh: Mesh; dispose: () => void } {
+): { mesh: Mesh; setXRay: (enabled: boolean) => void; dispose: () => void } {
   const { size, originE, originN, stepM, dem } = patch;
   let minZ = Infinity;
   let maxZ = -Infinity;
@@ -324,12 +382,21 @@ export function buildTargetPatchMesh(
     side: DoubleSide,
   });
   applyCurvaturePositionNode(mat, camXZ);
+  applyContourEmissive(mat, camXZ, 0.95);
   const mesh = new Mesh(geo, mat);
   mesh.receiveShadow = true;
   mesh.frustumCulled = false;
 
+  let xrayEnabled = false;
+  const setXRay = (enabled: boolean) => {
+    if (enabled === xrayEnabled) return;
+    xrayEnabled = enabled;
+    setMaterialXRay(mat, enabled);
+  };
+
   return {
     mesh,
+    setXRay,
     dispose() {
       geo.dispose();
       mat.dispose();

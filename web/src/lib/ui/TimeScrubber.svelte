@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy, onMount } from 'svelte';
   import type { HorizonWindow, TopocentricState } from '../compute/types';
   import { formatPragueClock, formatPragueTime } from '../time/czech-time';
 
@@ -15,6 +16,7 @@
     ontimechange: (nextTRelS: number) => void;
     onsnap: () => void;
     ontogglezoom: () => void;
+    onheightchange?: (h: number) => void;
   }
 
   let {
@@ -30,7 +32,30 @@
     ontimechange,
     onsnap,
     ontogglezoom,
+    onheightchange,
   }: Props = $props();
+
+  let rootEl: HTMLDivElement | undefined = $state();
+  let resizeObserver: ResizeObserver | null = null;
+
+  onMount(() => {
+    if (!rootEl) return;
+    const emitHeight = (h?: number) => {
+      if (!rootEl) return;
+      onheightchange?.(Math.ceil(h ?? rootEl.getBoundingClientRect().height));
+    };
+    emitHeight();
+    resizeObserver = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      emitHeight(entry?.borderBoxSize?.[0]?.blockSize);
+    });
+    resizeObserver.observe(rootEl);
+  });
+
+  onDestroy(() => {
+    resizeObserver?.disconnect();
+    resizeObserver = null;
+  });
 
   function formatUtc(ms: number): string {
     const d = new Date(ms);
@@ -99,7 +124,12 @@
   });
 </script>
 
-<div class="time-scrubber" data-testid="time-scrubber" aria-label="Time Scrubber">
+<div
+  class="time-scrubber"
+  data-testid="time-scrubber"
+  aria-label="Time Scrubber"
+  bind:this={rootEl}
+>
   <div class="scrubber-top">
     <div class="time-readout">
       <span class="mono local-main" data-testid="scrubber-local">{formatPragueTime(currentMs)}</span>
@@ -407,5 +437,105 @@
     justify-content: space-between;
     font-size: 9.5px;
     color: var(--text-secondary);
+  }
+
+  @media (max-width: 820px) {
+    .time-scrubber {
+      left: calc(8px + var(--safe-left));
+      right: calc(8px + var(--safe-right));
+      bottom: calc(8px + var(--safe-bottom));
+      padding: 7px 10px 6px;
+      gap: 5px;
+    }
+
+    .scrubber-top {
+      gap: 5px 6px;
+      font-size: 10.5px;
+    }
+
+    .time-readout {
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .local-main {
+      font-size: 12px;
+      white-space: nowrap;
+    }
+
+    .horizon-pills {
+      gap: 4px;
+    }
+
+    .win-pill {
+      padding: 3px 7px;
+      min-height: 26px;
+      font-size: 10px;
+      display: inline-flex;
+      align-items: center;
+    }
+
+    .body-readout {
+      width: 100%;
+      justify-content: space-between;
+      gap: 5px;
+      flex-wrap: wrap;
+    }
+
+    .pill {
+      padding: 3px 7px;
+      min-height: 26px;
+      display: inline-flex;
+      align-items: center;
+      font-size: 10px;
+    }
+
+    .mode-btn,
+    .snap-btn {
+      padding: 3px 8px;
+      min-height: 26px;
+      font-size: 10.5px;
+      display: inline-flex;
+      align-items: center;
+    }
+
+    .track-wrap {
+      height: 28px;
+    }
+
+    .track-bands {
+      top: 8px;
+      bottom: 8px;
+    }
+
+    #time-slider {
+      height: 28px;
+    }
+
+    #time-slider::-webkit-slider-runnable-track {
+      height: 12px;
+    }
+
+    #time-slider::-webkit-slider-thumb {
+      width: 20px;
+      height: 20px;
+      margin-top: -4px;
+    }
+
+    #time-slider::-moz-range-track {
+      height: 12px;
+    }
+
+    #time-slider::-moz-range-thumb {
+      width: 20px;
+      height: 20px;
+      box-sizing: border-box;
+    }
+  }
+
+  @media (max-width: 540px) {
+    .utc {
+      display: none;
+    }
   }
 </style>

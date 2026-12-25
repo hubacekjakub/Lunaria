@@ -7,9 +7,11 @@
 
 import initWasm, { body_state_vec, next_full_moon_utc_ms } from '../wasm-pkg/terrain_wasm.js';
 import {
+  checkTargetLosOnGrids,
   enuToWgs84 as geoEnuToWgs84,
   sampleGroundZFromGrid,
   wgs84ToEnu as geoWgs84ToEnu,
+  type CanopyGrid,
   type InnerDemGrid,
 } from './geo-enu';
 import type {
@@ -27,6 +29,7 @@ import type {
   MagneticSnapResult,
   MonthCalendarSweep,
   PackMetadata,
+  TargetLosStatus,
   TargetPatchData,
   TopocentricState,
   TrackSample,
@@ -97,6 +100,7 @@ export class LunariaComputeEngine {
   private wasmReady = false;
   private origin: EnuOrigin | null = null;
   private innerGrid: InnerDemGrid | null = null;
+  private canopyGrid: CanopyGrid | null = null;
 
   public backend: ComputeBackend = 'WASM CPU';
   public adapterName = 'WASM CPU Worker';
@@ -161,6 +165,7 @@ export class LunariaComputeEngine {
       cellM: loaded.innerGrid.cellM,
       dem: innerDem,
     };
+    this.canopyGrid = null;
 
     const viewfinderTerrain: ViewfinderTerrainData = {
       innerW: loaded.viewfinderTerrain.innerW,
@@ -180,6 +185,16 @@ export class LunariaComputeEngine {
       outerDem: loaded.viewfinderTerrain.outerDem
         ? new Float32Array(loaded.viewfinderTerrain.outerDem)
         : null,
+    };
+
+    this.canopyGrid = {
+      width: viewfinderTerrain.innerW,
+      height: viewfinderTerrain.innerH,
+      originE: viewfinderTerrain.innerOriginE,
+      originN: viewfinderTerrain.innerOriginN,
+      cellM: viewfinderTerrain.innerCellM,
+      canopy: viewfinderTerrain.innerCanopy,
+      walk: viewfinderTerrain.innerWalk,
     };
 
     // Attempt WebGPU WGSL backend using buffers transferred from the worker.
@@ -253,6 +268,44 @@ export class LunariaComputeEngine {
 
   sampleGroundZ(eastM: number, northM: number): number {
     return sampleGroundZFromGrid(this.reqGrid(), eastM, northM);
+  }
+
+  checkTargetLos(
+    camE: number,
+    camN: number,
+    obsZ: number,
+    targetE: number,
+    targetN: number,
+    targetZ: number,
+    refractionK = 0.13,
+    clearanceRadiusM = 70
+  ): TargetLosStatus {
+    if (!this.innerGrid) {
+      const dist = Math.hypot(targetE - camE, targetN - camN);
+      const coeff = (1.0 - refractionK) / (2.0 * 6_371_000.0);
+      const targetAltDeg =
+        (Math.atan2(targetZ - obsZ - coeff * dist * dist, Math.max(1.0, dist)) * 180.0) / Math.PI;
+      return {
+        blocked: false,
+        blockerDistM: null,
+        maxRidgeAltDeg: targetAltDeg,
+        targetAltDeg,
+        deficitDeg: 0,
+        reason: 'clear',
+      };
+    }
+    return checkTargetLosOnGrids(
+      this.innerGrid,
+      this.canopyGrid,
+      camE,
+      camN,
+      obsZ,
+      targetE,
+      targetN,
+      targetZ,
+      refractionK,
+      clearanceRadiusM
+    );
   }
 
   innerCellM(): number {
@@ -559,5 +612,6 @@ export class LunariaComputeEngine {
     this.workerPending.clear();
     this.origin = null;
     this.innerGrid = null;
+    this.canopyGrid = null;
   }
 }

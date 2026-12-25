@@ -236,6 +236,15 @@ export interface TargetPatchData {
   dem: Float32Array;
 }
 
+export interface TargetLosStatus {
+  blocked: boolean;
+  blockerDistM: number | null;
+  maxRidgeAltDeg: number;
+  targetAltDeg: number;
+  deficitDeg: number; // positive when ridge/canopy rises above target
+  reason: 'clear' | 'terrain' | 'canopy';
+}
+
 export const WALK_MASK = {
   WATER: 0x01,
   BUILDING: 0x02,

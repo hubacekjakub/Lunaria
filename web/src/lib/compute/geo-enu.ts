@@ -2,13 +2,14 @@
 // Matches `crates/astro-core/src/coords.rs` and `crates/terrain-core/src/pyramid.rs`
 // so main-thread UI/map boundary conversions run in < 0.01 ms with zero WASM/worker round-trip.
 
-import type { EnuOrigin } from './types';
+import { WALK_MASK, type EnuOrigin, type TargetLosStatus } from './types';
 
 const GRS80_A_M = 6_378_137.0;
 const GRS80_F = 1.0 / 298.257_222_101;
 const GRS80_E2 = GRS80_F * (2.0 - GRS80_F);
 const GRS80_B_M = GRS80_A_M * (1.0 - GRS80_F);
 const GRS80_EP2 = (GRS80_A_M * GRS80_A_M - GRS80_B_M * GRS80_B_M) / (GRS80_B_M * GRS80_B_M);
+const EARTH_RADIUS_M = 6_371_000.0;
 const DEG_TO_RAD = Math.PI / 180.0;
 const RAD_TO_DEG = 180.0 / Math.PI;
 
@@ -19,6 +20,16 @@ export interface InnerDemGrid {
   originN: number;
   cellM: number;
   dem: Float32Array;
+}
+
+export interface CanopyGrid {
+  width: number;
+  height: number;
+  originE: number;
+  originN: number;
+  cellM: number;
+  canopy: Float32Array;
+  walk?: Uint8Array;
 }
 
 function geodeticToEcef(latDeg: number, lonDeg: number, hM: number): [number, number, number] {
@@ -150,4 +161,130 @@ export function sampleGroundZFromGrid(
   const v0 = v00 + (v10 - v00) * tx;
   const v1 = v01 + (v11 - v01) * tx;
   return v0 + (v1 - v0) * ty;
+}
+
+/**
+ * Deterministic line-of-sight check between camera eye and target anchor using
+ * curvature + refraction drop `Δz(d) = -(1 - k) * d^2 / (2R)`.
+ * Canopy uses the same forest-masked 12 m cap as `terrain-mesh.ts` and starts at
+ * `d >= 60 m` so coarse 40 m cells near the camera do not false-block clear spots.
+ */
+export function checkTargetLosOnGrids(
+  innerDem: InnerDemGrid,
+  canopyGrid: CanopyGrid | null,
+  camE: number,
+  camN: number,
+  obsZ: number,
+  targetE: number,
+  targetN: number,
+  targetZ: number,
+  refractionK = 0.13,
+  clearanceRadiusM = 70
+): TargetLosStatus {
+  const dx = targetE - camE;
+  const dy = targetN - camN;
+  const dist = Math.hypot(dx, dy);
+  const coeff = (1.0 - refractionK) / (2.0 * EARTH_RADIUS_M);
+  const targetDrop = -coeff * dist * dist;
+  const targetAltRad = Math.atan2(targetZ - obsZ + targetDrop, Math.max(1.0, dist));
+  const targetAltDeg = targetAltRad * RAD_TO_DEG;
+
+  if (dist <= clearanceRadiusM + 35) {
+    return {
+      blocked: false,
+      blockerDistM: null,
+      maxRidgeAltDeg: targetAltDeg,
+      targetAltDeg,
+      deficitDeg: 0,
+      reason: 'clear',
+    };
+  }
+
+  const dirE = dx / dist;
+  const dirN = dy / dist;
+  const step = Math.max(1.0, innerDem.cellM);
+  const endD = dist - clearanceRadiusM;
+
+  let maxBareAltRad = -Math.PI * 0.5;
+  let maxBareDistM: number | null = null;
+  let maxCanopyAltRad = -Math.PI * 0.5;
+  let maxCanopyDistM: number | null = null;
+
+  for (let d = 25; d <= endD; d += step) {
+    const e = camE + dirE * d;
+    const n = camN + dirN * d;
+    const demZ = sampleGroundZFromGrid(innerDem, e, n);
+    if (!Number.isFinite(demZ)) continue;
+
+    const drop = -coeff * d * d;
+    const bareAltRad = Math.atan2(demZ - obsZ + drop, d);
+    if (bareAltRad > maxBareAltRad) {
+      maxBareAltRad = bareAltRad;
+      maxBareDistM = d;
+    }
+
+    if (canopyGrid && d >= 60) {
+      const cx = Math.floor((e - canopyGrid.originE) / canopyGrid.cellM);
+      const cy = Math.floor((n - canopyGrid.originN) / canopyGrid.cellM);
+      if (cx >= 0 && cy >= 0 && cx < canopyGrid.width && cy < canopyGrid.height) {
+        const idx = cy * canopyGrid.width + cx;
+        let canopyH = canopyGrid.canopy[idx];
+        if (Number.isFinite(canopyH) && canopyH > 0) {
+          if (canopyGrid.walk) {
+            const mask = canopyGrid.walk[idx];
+            const isForest = (mask & WALK_MASK.FOREST_DENSE) !== 0;
+            const isWater = (mask & WALK_MASK.WATER) !== 0;
+            canopyH = isForest && !isWater ? Math.min(12.0, canopyH) : 0;
+          } else {
+            canopyH = Math.min(12.0, canopyH);
+          }
+          if (canopyH > 0) {
+            const canopyAltRad = Math.atan2(demZ + canopyH - obsZ + drop, d);
+            if (canopyAltRad > maxCanopyAltRad) {
+              maxCanopyAltRad = canopyAltRad;
+              maxCanopyDistM = d;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const maxBareAltDeg = maxBareAltRad > -Math.PI * 0.49 ? maxBareAltRad * RAD_TO_DEG : targetAltDeg;
+  const maxCanopyAltDeg =
+    maxCanopyAltRad > -Math.PI * 0.49 ? maxCanopyAltRad * RAD_TO_DEG : targetAltDeg;
+
+  const bareDeficitDeg = maxBareAltDeg - targetAltDeg;
+  if (bareDeficitDeg > 0.25) {
+    return {
+      blocked: true,
+      blockerDistM: maxBareDistM,
+      maxRidgeAltDeg: maxBareAltDeg,
+      targetAltDeg,
+      deficitDeg: bareDeficitDeg,
+      reason: 'terrain',
+    };
+  }
+
+  const canopyDeficitDeg = maxCanopyAltDeg - targetAltDeg;
+  if (canopyDeficitDeg > 0.35) {
+    return {
+      blocked: true,
+      blockerDistM: maxCanopyDistM,
+      maxRidgeAltDeg: maxCanopyAltDeg,
+      targetAltDeg,
+      deficitDeg: canopyDeficitDeg,
+      reason: 'canopy',
+    };
+  }
+
+  const maxRidgeAltDeg = Math.max(maxBareAltDeg, maxCanopyAltDeg);
+  return {
+    blocked: false,
+    blockerDistM: null,
+    maxRidgeAltDeg,
+    targetAltDeg,
+    deficitDeg: maxRidgeAltDeg - targetAltDeg,
+    reason: 'clear',
+  };
 }

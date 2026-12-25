@@ -70,8 +70,11 @@
   let basemap = $state<BasemapKind>('ztm');
   let focalMm = $state(300);
   let pipExpanded = $state(false);
-  let menuOpen = $state(true);
+  let pipMinimized = $state(false);
+  let isMobile = $state(typeof window !== 'undefined' ? window.innerWidth <= 820 : false);
+  let menuOpen = $state(typeof window !== 'undefined' ? window.innerWidth > 820 : true);
   let calendarOpen = $state(false);
+  let scrubberHeight = $state(82);
 
   let placementMode = $state<PlacementMode>('camera');
   let magnetismOn = $state(true);
@@ -193,6 +196,20 @@
     const bodyDiamDeg = bodyState ? (bodyState.semi_diam_rad * 2 * 180) / Math.PI : 0.54;
     const scaleRatio = bodyDiamDeg / Math.max(0.05, subjAngDeg);
     return { distKm: distM / 1000, azDeg, targetAltDeg, bodyDiamDeg, scaleRatio };
+  });
+
+  const targetLos = $derived.by(() => {
+    if (!camEnu || !targetEnu || status !== 'ready') return null;
+    return engine.checkTargetLos(
+      camEnu.e,
+      camEnu.n,
+      camEnu.gz + 1.7,
+      targetEnu.e,
+      targetEnu.n,
+      targetEnu.targetZ,
+      0.13,
+      activeInverseParams?.target_clearance_radius_m ?? 70
+    );
   });
 
   function syncUrlState(): void {
@@ -496,11 +513,21 @@
     return { east_m: e.east_m, north_m: e.north_m };
   };
 
+  let mobileMql: MediaQueryList | null = null;
+  const onMobileChange = (e: MediaQueryListEvent) => {
+    isMobile = e.matches;
+  };
+
   onMount(() => {
+    mobileMql = window.matchMedia('(max-width: 820px)');
+    isMobile = mobileMql.matches;
+    mobileMql.addEventListener('change', onMobileChange);
     void loadLocality(selectedSlug);
   });
 
   onDestroy(() => {
+    mobileMql?.removeEventListener('change', onMobileChange);
+    mobileMql = null;
     if (debounceTimer) clearTimeout(debounceTimer);
     if (snapTimer) clearTimeout(snapTimer);
     engine.dispose();
@@ -508,7 +535,7 @@
 </script>
 
 <div class="shell" data-status={status} data-computing={computing ? 'true' : 'false'}>
-  <section class="map-stage" aria-label="Map View">
+  <section class="map-stage" aria-label="Map View" style={`--scrubber-h: ${scrubberHeight}px`}>
     <MapView
       {basemap}
       {bounds}
@@ -558,7 +585,10 @@
       getMonthCalendarSweep={(p, s, d, la, lo, el, amin, amax) =>
         engine.getMonthCalendarSweep(p, s, d, la, lo, el, amin, amax)}
       findNextFullMoonUtcMs={(ms) => engine.findNextFullMoonUtcMs(ms)}
-      ontoggle={(v) => (calendarOpen = v)}
+      ontoggle={(v) => {
+        calendarOpen = v;
+        if (v && isMobile) menuOpen = false;
+      }}
       ondatechange={(d) => {
         dateStr = d;
         syncUrlState();
@@ -607,7 +637,7 @@
       <span class="brand">LUNARIA</span>
       {#if activeTargetGeo}
         <span class="sep">·</span>
-        <span>{activeTargetGeo.name}</span>
+        <span class="target-name">{activeTargetGeo.name}</span>
       {/if}
       {#if status === 'error'}
         <span class="badge err">{errorMsg}</span>
@@ -624,13 +654,13 @@
     {/if}
 
     <!-- Bottom-left legend + required CC BY 4.0 attribution -->
-    <div class={['map-footer', calendarOpen && 'shifted']}>
+    <div class={['map-footer', calendarOpen && 'shifted', pipMinimized && 'pip-minimized']}>
       <div class="legend mono">
         <span><i style="background:#38bdf8"></i>50% Viable</span>
         <span><i style="background:#bae6fd"></i>70% Strong</span>
         <span><i style="background:#fef3c7"></i>90% Prime</span>
       </div>
-      <div class="attribution">{CUZK_ATTRIBUTION}</div>
+      <div class="attribution">{isMobile ? '© ČÚZK (CC BY 4.0)' : CUZK_ATTRIBUTION}</div>
     </div>
 
     <!-- Dedicated 3D Telephoto Camera PiP sitting cleanly above full-width bottom timeline -->
@@ -646,10 +676,13 @@
       {focalMm}
       {bodyState}
       {horizonProfile}
+      {targetLos}
       expanded={pipExpanded}
+      minimized={pipMinimized}
       {toEnu}
       onfocalchange={(mm) => (focalMm = mm)}
       ontoggleexpand={() => (pipExpanded = !pipExpanded)}
+      ontoggleminimize={() => (pipMinimized = !pipMinimized)}
     />
 
     <!-- Full-width bottom 24h time scrubber with pre-calculated horizon zones -->
@@ -674,12 +707,34 @@
         }
       }}
       ontogglezoom={() => (timelineZoomed = !timelineZoomed)}
+      onheightchange={(h) => (scrubberHeight = h)}
     />
 
     {#if !menuOpen}
-      <button type="button" class="menu-reopen" onclick={() => (menuOpen = true)}>Menu</button>
+      <button
+        type="button"
+        class="menu-reopen"
+        onclick={() => {
+          menuOpen = true;
+          if (isMobile) calendarOpen = false;
+        }}
+      >
+        Menu
+      </button>
     {/if}
   </section>
+
+  {#if isMobile && (menuOpen || calendarOpen)}
+    <button
+      type="button"
+      class="mobile-scrim"
+      aria-label="Close panel"
+      onclick={() => {
+        menuOpen = false;
+        calendarOpen = false;
+      }}
+    ></button>
+  {/if}
 
   {#if menuOpen}
     <ControlRail
@@ -821,6 +876,14 @@
     font-weight: 700;
     letter-spacing: 0.12em;
     color: var(--text-lunar);
+    flex-shrink: 0;
+  }
+
+  .target-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .sep {
@@ -878,7 +941,7 @@
 
   .map-footer {
     position: absolute;
-    bottom: 102px;
+    bottom: calc(var(--scrubber-h, 82px) + 20px);
     left: 12px;
     display: flex;
     flex-direction: column;
@@ -934,5 +997,99 @@
     font-size: 12px;
     cursor: pointer;
     z-index: 12;
+  }
+
+  .mobile-scrim {
+    position: fixed;
+    inset: 0;
+    background: rgba(5, 8, 17, 0.56);
+    border: none;
+    padding: 0;
+    margin: 0;
+    z-index: 22;
+    cursor: pointer;
+    backdrop-filter: blur(2px);
+  }
+
+  @media (max-width: 820px) {
+    .stage-status {
+      left: calc(10px + var(--safe-left));
+      right: calc(74px + var(--safe-right));
+      top: calc(8px + var(--safe-top));
+      padding: 5px 10px;
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+      min-height: 34px;
+    }
+
+    .badge {
+      flex-shrink: 0;
+      font-size: 10px;
+      padding: 2px 6px;
+    }
+
+    .menu-reopen {
+      top: calc(8px + var(--safe-top));
+      right: calc(10px + var(--safe-right));
+      min-height: 34px;
+      padding: 6px 12px;
+      z-index: 14;
+      display: inline-flex;
+      align-items: center;
+    }
+
+    .map-footer,
+    .map-footer.shifted,
+    .map-footer.pip-minimized {
+      top: calc(52px + var(--safe-top));
+      right: calc(10px + var(--safe-right));
+      bottom: auto;
+      left: auto;
+      align-items: flex-end;
+      z-index: 9;
+      pointer-events: none;
+    }
+
+    .legend {
+      display: none;
+    }
+
+    .attribution {
+      font-size: 9.5px;
+      padding: 4px 8px;
+      min-height: 24px;
+      display: inline-flex;
+      align-items: center;
+      white-space: nowrap;
+    }
+
+    .tactical-bar {
+      top: calc(88px + var(--safe-top));
+      left: calc(10px + var(--safe-left));
+      right: calc(10px + var(--safe-right));
+      transform: none;
+      display: flex;
+      justify-content: space-between;
+      width: auto;
+      gap: 3px;
+      padding: 3px;
+    }
+
+    .t-btn {
+      flex: 1;
+      padding: 6px 4px;
+      font-size: 11px;
+      text-align: center;
+      min-height: 30px;
+    }
+
+    .snap-toast {
+      top: calc(128px + var(--safe-top));
+      max-width: calc(100vw - 24px - var(--safe-left) - var(--safe-right));
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
   }
 </style>

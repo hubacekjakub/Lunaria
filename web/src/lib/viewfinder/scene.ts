@@ -1,11 +1,16 @@
 import {
+  BufferAttribute,
+  BufferGeometry,
   DirectionalLight,
   FogExp2,
   HemisphereLight,
+  LineBasicNodeMaterial,
+  LineSegments,
   PCFShadowMap,
   PerspectiveCamera,
   Scene,
   Timer,
+  Vector2,
   WebGPURenderer,
 } from 'three/webgpu';
 import { uniform } from 'three/tsl';
@@ -27,7 +32,6 @@ import {
   CURVATURE_COEFF,
   type TerrainMeshBundle,
 } from './terrain-mesh';
-import { Vector2 } from 'three/webgpu';
 
 export interface ViewfinderCameraParams {
   camE: number;
@@ -41,6 +45,8 @@ export interface ViewfinderCameraParams {
   bodyState: TopocentricState | null;
   horizonProfile: HorizonProfile | null;
   showHorizonLine: boolean;
+  targetBlocked?: boolean;
+  terrainXRay?: boolean;
 }
 
 export class ViewfinderController {
@@ -54,10 +60,22 @@ export class ViewfinderController {
   private bodyLight = new DirectionalLight(0xdbeafe, 1.6);
   private celestial: CelestialBundle;
   private terrainBundle: TerrainMeshBundle | null = null;
-  private patchBundle: { mesh: import('three/webgpu').Mesh; dispose: () => void } | null = null;
+  private patchBundle: {
+    mesh: import('three/webgpu').Mesh;
+    setXRay: (enabled: boolean) => void;
+    dispose: () => void;
+  } | null = null;
   private proxyBundle: LandmarkProxyBundle | null = null;
   private horizonBundle: { line: import('three/webgpu').Line; dispose: () => void } | null = null;
   private lastHorizonProfile: HorizonProfile | null = null;
+  private ghostBeacon: LineSegments;
+  private ghostBeaconGeo: BufferGeometry;
+  private ghostBeaconMat: LineBasicNodeMaterial;
+  private terrainXRay = false;
+
+  private canvas: HTMLCanvasElement | null = null;
+  private onContextLost: ((e: Event) => void) | null = null;
+  private onContextRestored: (() => void) | null = null;
 
   private pendingRaf = 0;
   private initialized = false;
@@ -73,20 +91,53 @@ export class ViewfinderController {
     this.celestial = buildCelestialRig();
     this.scene.add(this.celestial.skyDome);
     this.scene.add(this.celestial.discMesh);
+
+    const segs = 16;
+    const verts: number[] = [];
+    for (let i = 0; i < segs; i++) {
+      const a0 = (i / segs) * Math.PI * 2;
+      const a1 = ((i + 1) / segs) * Math.PI * 2;
+      verts.push(Math.cos(a0), 0, Math.sin(a0), Math.cos(a1), 0, Math.sin(a1));
+    }
+    // Crosshair + vertical mast so the occluded target stays readable through ridges.
+    verts.push(-1.35, 0, 0, 1.35, 0, 0);
+    verts.push(0, 0, -1.35, 0, 0, 1.35);
+    verts.push(0, -0.35, 0, 0, 2.6, 0);
+    this.ghostBeaconGeo = new BufferGeometry();
+    this.ghostBeaconGeo.setAttribute('position', new BufferAttribute(new Float32Array(verts), 3));
+    this.ghostBeaconMat = new LineBasicNodeMaterial({
+      color: 0xfef3c7,
+      transparent: true,
+      opacity: 0.85,
+      depthTest: false,
+      depthWrite: false,
+      fog: false,
+    });
+    this.ghostBeacon = new LineSegments(this.ghostBeaconGeo, this.ghostBeaconMat);
+    this.ghostBeacon.renderOrder = 20;
+    this.ghostBeacon.frustumCulled = false;
+    this.ghostBeacon.visible = false;
+    this.scene.add(this.ghostBeacon);
   }
 
-  async init(canvas: HTMLCanvasElement, width: number, height: number): Promise<'WebGPU' | 'WebGL2'> {
+  async init(
+    canvas: HTMLCanvasElement,
+    width: number,
+    height: number,
+    onContextChange?: (state: 'ok' | 'lost') => void
+  ): Promise<'WebGPU' | 'WebGL2'> {
     if (this.initialized || this.disposed) return this.backendLabel;
     const shared = await getSharedGpuDevice();
     if (this.disposed) return this.backendLabel;
 
+    const isCompactViewport = window.innerWidth <= 820;
     const renderer = new WebGPURenderer({
       canvas,
-      antialias: true,
+      antialias: !isCompactViewport,
       alpha: false,
       ...(shared ? { device: shared.device } : {}),
     });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, isCompactViewport ? 1.5 : 2));
     renderer.setSize(Math.max(1, width), Math.max(1, height), false);
     renderer.shadowMap.enabled = false;
     renderer.shadowMap.type = PCFShadowMap;
@@ -97,6 +148,18 @@ export class ViewfinderController {
       renderer.dispose();
       return this.backendLabel;
     }
+
+    this.canvas = canvas;
+    this.onContextLost = (e: Event) => {
+      e.preventDefault();
+      onContextChange?.('lost');
+    };
+    this.onContextRestored = () => {
+      onContextChange?.('ok');
+      this.restoreRender();
+    };
+    canvas.addEventListener('webglcontextlost', this.onContextLost, false);
+    canvas.addEventListener('webglcontextrestored', this.onContextRestored, false);
 
     this.renderer = renderer;
     this.initialized = true;
@@ -120,6 +183,7 @@ export class ViewfinderController {
       this.terrainBundle = null;
     }
     this.terrainBundle = buildTerrainMeshes(terrain, landmarkEnuPads, this.camXZ);
+    this.terrainBundle.setXRay(this.terrainXRay);
     this.scene.add(this.terrainBundle.innerMesh);
     if (this.terrainBundle.outerMesh) {
       this.scene.add(this.terrainBundle.outerMesh);
@@ -145,6 +209,7 @@ export class ViewfinderController {
       this.patchBundle = null;
     }
     this.patchBundle = buildTargetPatchMesh(patch, this.camXZ, landmark);
+    this.patchBundle.setXRay(this.terrainXRay);
     this.scene.add(this.patchBundle.mesh);
     this.proxyBundle = buildLandmarkProxy(landmark, anchorE, anchorN, groundZ);
     this.scene.add(this.proxyBundle.group);
@@ -166,8 +231,19 @@ export class ViewfinderController {
     // Aim camera at the curvature-adjusted landmark position so it matches exact apparent elevation.
     const de = params.targetE - params.camE;
     const dn = params.targetN - params.camN;
+    const dist = Math.hypot(de, dn);
     const dropY = -CURVATURE_COEFF * (de * de + dn * dn);
     this.camera.lookAt(params.targetE, params.targetZ + dropY, -params.targetN);
+
+    const wantXRay = params.terrainXRay ?? false;
+    this.terrainXRay = wantXRay;
+    this.terrainBundle?.setXRay(wantXRay);
+    this.patchBundle?.setXRay(wantXRay);
+
+    const beaconScale = Math.max(10, dist * 0.007);
+    this.ghostBeacon.position.set(params.targetE, params.targetZ + dropY, -params.targetN);
+    this.ghostBeacon.scale.setScalar(beaconScale);
+    this.ghostBeacon.visible = params.targetBlocked === true;
 
     if (this.proxyBundle) {
       this.proxyBundle.updateCurvature(params.camE, params.camN);
@@ -221,14 +297,22 @@ export class ViewfinderController {
   }
 
   resize(width: number, height: number): void {
-    const w = Math.max(1, Math.round(width));
-    const h = Math.max(1, Math.round(height));
+    if (width < 2 || height < 2) return;
+    const w = Math.round(width);
+    const h = Math.round(height);
     this.camera.aspect = Math.max(0.2, w / h);
     this.camera.updateProjectionMatrix();
     if (this.renderer) {
+      this.renderer.setPixelRatio(
+        Math.min(window.devicePixelRatio || 1, window.innerWidth <= 820 ? 1.5 : 2)
+      );
       this.renderer.setSize(w, h, false);
       this.scheduleRender();
     }
+  }
+
+  restoreRender(): void {
+    this.scheduleRender();
   }
 
   private scheduleRender(): void {
@@ -253,10 +337,24 @@ export class ViewfinderController {
       cancelAnimationFrame(this.pendingRaf);
       this.pendingRaf = 0;
     }
+    if (this.canvas) {
+      if (this.onContextLost) {
+        this.canvas.removeEventListener('webglcontextlost', this.onContextLost, false);
+      }
+      if (this.onContextRestored) {
+        this.canvas.removeEventListener('webglcontextrestored', this.onContextRestored, false);
+      }
+    }
+    this.canvas = null;
+    this.onContextLost = null;
+    this.onContextRestored = null;
+
     this.terrainBundle?.dispose();
     this.patchBundle?.dispose();
     this.proxyBundle?.dispose();
     this.horizonBundle?.dispose();
+    this.ghostBeaconGeo.dispose();
+    this.ghostBeaconMat.dispose();
     this.celestial.dispose();
     this.renderer?.dispose();
     this.renderer = null;

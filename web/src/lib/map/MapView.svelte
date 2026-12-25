@@ -72,6 +72,7 @@
   let contextLostTimer: ReturnType<typeof setTimeout> | null = null;
   let lastBasemap: BasemapKind | null = null;
   let lastBoundsKey = '';
+  let resizeObserver: ResizeObserver | null = null;
 
   const hillshadeCanvas = document.createElement('canvas');
   const contourCanvas = document.createElement('canvas');
@@ -445,6 +446,12 @@
   }
 
   onMount(() => {
+    if (containerEl) {
+      resizeObserver = new ResizeObserver(() => {
+        map?.resize();
+      });
+      resizeObserver.observe(containerEl);
+    }
     if (!mapMountEl) return;
     lastBasemap = basemap;
     let m: MapLibreMap | null = null;
@@ -555,7 +562,13 @@
       ctSrc?.setCoordinates?.(bounds.quad);
       const sw = bounds.quad[3];
       const ne = bounds.quad[1];
-      map.fitBounds([sw, ne], { padding: { top: 64, bottom: 118, left: 60, right: 320 }, duration: 0 });
+      const isMobile = typeof window !== 'undefined' && window.innerWidth <= 820;
+      map.fitBounds([sw, ne], {
+        padding: isMobile
+          ? { top: 140, bottom: 320, left: 20, right: 20 }
+          : { top: 64, bottom: 118, left: 60, right: 320 },
+        duration: 0,
+      });
     }
   });
 
@@ -602,6 +615,8 @@
   });
 
   onDestroy(() => {
+    resizeObserver?.disconnect();
+    resizeObserver = null;
     if (contextLostTimer) {
       clearTimeout(contextLostTimer);
       contextLostTimer = null;

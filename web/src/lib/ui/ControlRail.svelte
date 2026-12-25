@@ -603,11 +603,41 @@
 
   @media (max-width: 820px) {
     .control-rail {
-      position: absolute;
+      position: fixed;
       right: 0;
       top: 0;
-      z-index: 20;
-      width: min(300px, 88vw);
+      height: 100dvh;
+      z-index: 25;
+      width: min(320px, 90vw);
+      padding-top: calc(13px + var(--safe-top));
+      padding-bottom: calc(20px + var(--safe-bottom));
+      padding-right: calc(13px + var(--safe-right));
+      background: rgba(7, 12, 22, 0.98);
+      backdrop-filter: blur(16px);
+      -webkit-overflow-scrolling: touch;
+      box-shadow: -12px 0 36px rgba(0, 0, 0, 0.65);
+    }
+
+    select.input {
+      font-size: 16px;
+      min-height: 40px;
+    }
+
+    .spot-item,
+    .seg-btn {
+      min-height: 40px;
+    }
+
+    .ghost-btn {
+      min-height: 34px;
+      padding: 5px 11px;
+    }
+
+    .maps-link {
+      padding: 6px 10px;
+      min-height: 32px;
+      display: inline-flex;
+      align-items: center;
     }
   }
 </style>
